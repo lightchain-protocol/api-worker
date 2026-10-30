@@ -31,6 +31,7 @@ import (
 
 	"github.com/lightchain/worker/internal/metrics"
 	"github.com/lightchain/worker/internal/ollama"
+	"github.com/lightchain/worker/internal/openai"
 	"github.com/lightchain/worker/internal/search"
 )
 
@@ -63,14 +64,31 @@ type StreamingInferenceClient interface {
 	ChatStream(ctx context.Context, model string, messages []ollama.ChatMessage, h ollama.StreamHandlers) (string, ollama.StreamStats, error)
 }
 
-// overridingInferenceClient is the optional per-job override extension of
-// InferenceClient, satisfied by *ollama.OllamaClient. When cfg.ModelOptions
-// has an entry for the job's model, stage 5 runs on a WithOverrides copy
-// instead of the shared client. A client without it logs a warning and runs
-// unoverridden — production always wires *ollama.OllamaClient, so the
-// fallback exists for tests and hypothetical alternative clients.
-type overridingInferenceClient interface {
-	WithOverrides(mutate func(*ollama.ClientOptions)) *ollama.OllamaClient
+// configuredInferenceClient is an InferenceClient that reports the options
+// it sends, which is what a WithOverrides copy returns.
+type configuredInferenceClient interface {
+	InferenceClient
+	Options() ollama.ClientOptions
+}
+
+// withOverrides is the optional per-job override extension of
+// InferenceClient. When cfg.ModelOptions has an entry for the job's model,
+// stage 5 runs on a WithOverrides copy instead of the shared client. Each
+// backend's WithOverrides returns its own concrete type, so both are matched
+// here. A client with neither reports false: the handler then logs a warning
+// and runs unoverridden, a fallback that exists for test doubles.
+func withOverrides(c InferenceClient, mutate func(*ollama.ClientOptions)) (configuredInferenceClient, bool) {
+	switch oc := c.(type) {
+	case interface {
+		WithOverrides(mutate func(*ollama.ClientOptions)) *ollama.OllamaClient
+	}:
+		return oc.WithOverrides(mutate), true
+	case interface {
+		WithOverrides(mutate func(*ollama.ClientOptions)) *openai.Client
+	}:
+		return oc.WithOverrides(mutate), true
+	}
+	return nil, false
 }
 
 // JobExecutionClient submits job lifecycle transactions on-chain.
@@ -440,15 +458,7 @@ func (h *JobHandler) inferenceClientFor(logger *slog.Logger, modelName string) (
 	if !ok {
 		return h.ollamaClient, report(h.ollamaClient), false
 	}
-	oc, ok := h.ollamaClient.(overridingInferenceClient)
-	if !ok {
-		logger.Warn("MODEL_OPTIONS entry configured but the inference client cannot apply overrides; running with process defaults",
-			"stage", "inference",
-			"model", modelName,
-		)
-		return h.ollamaClient, report(h.ollamaClient), false
-	}
-	client := oc.WithOverrides(func(o *ollama.ClientOptions) {
+	client, ok := withOverrides(h.ollamaClient, func(o *ollama.ClientOptions) {
 		if override.NumPredict != 0 {
 			o.NumPredict = override.NumPredict
 		}
@@ -462,6 +472,13 @@ func (h *JobHandler) inferenceClientFor(logger *slog.Logger, modelName string) (
 			o.ThinkLevel = override.ThinkLevel
 		}
 	})
+	if !ok {
+		logger.Warn("MODEL_OPTIONS entry configured but the inference client cannot apply overrides; running with process defaults",
+			"stage", "inference",
+			"model", modelName,
+		)
+		return h.ollamaClient, report(h.ollamaClient), false
+	}
 	return client, client.Options(), true
 }
 

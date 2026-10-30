@@ -48,6 +48,8 @@ import (
 	"github.com/lightchain/worker/internal/config"
 	"github.com/lightchain/worker/internal/gateway"
 	"github.com/lightchain/worker/internal/keystore"
+	"github.com/lightchain/worker/internal/ollama"
+	"github.com/lightchain/worker/internal/openai"
 	"github.com/lightchain/worker/internal/release"
 	"github.com/lightchain/worker/internal/service"
 )
@@ -583,6 +585,15 @@ func runPreflight() {
 	}
 }
 
+// ollamaURL is the Ollama the CLI probes: none for a worker that serves
+// from an inference API.
+func ollamaURL(cfg *config.RegistrationConfig) string {
+	if cfg.InferenceBackend == config.BackendOpenAI {
+		return ""
+	}
+	return cfg.OllamaURL
+}
+
 // newPreflightHandler builds the preflight for a worker whose key is loaded.
 func newPreflightHandler(
 	cfg *config.RegistrationConfig,
@@ -603,9 +614,12 @@ func newPreflightHandler(
 		ECDHPass:    cfg.WorkerKeystorePassword,
 		// Load only: preflight must never create the ECDH key as a side effect.
 		LoadECDHKey: keystore.Load,
-		OllamaURL:   cfg.OllamaURL,
+		OllamaURL:   ollamaURL(cfg),
 		BeaconURL:   cfg.BeaconAPIURL,
 		Out:         os.Stdout,
+	}
+	if cfg.InferenceBackend == config.BackendOpenAI {
+		h.InferenceAPI = openai.NewClient(cfg.InferenceAPI.URL, cfg.InferenceAPI.Key, cfg.InferenceAPI.Models, 30*time.Second, ollama.ClientOptions{})
 	}
 	if cfg.WorkerGatewayURL != "" {
 		h.Gateway = gateway.NewClient(cfg.WorkerGatewayURL, signingKey, logger)

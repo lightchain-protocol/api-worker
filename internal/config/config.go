@@ -50,6 +50,12 @@ type Config struct {
 	// Heartbeat
 	HeartbeatInterval time.Duration
 
+	// InferenceBackend is INFERENCE_BACKEND: "ollama" (the default) runs
+	// jobs on the local Ollama; "openai" sends them to InferenceAPI. The
+	// OLLAMA_TIMEOUT budget and the generation knobs apply to both.
+	InferenceBackend string
+	InferenceAPI     InferenceAPI
+
 	// Ollama
 	OllamaURL     string
 	OllamaTimeout time.Duration
@@ -518,6 +524,8 @@ func Load() (*Config, error) {
 	// at startup — a typo here would silently serve a paid Max job at the
 	// standard budget.
 	cfg.ModelOptions = parseModelOptions(os.Getenv("MODEL_OPTIONS"), cfg.SupportedModels, &errs)
+
+	cfg.InferenceBackend, cfg.InferenceAPI = loadInferenceBackend(cfg.SupportedModels, &errs)
 
 	// On-chain deadline guard. Defaults match pipeline's fallback reserves.
 	cfg.DeadlineGuardEnabled = parseBool("DEADLINE_GUARD_ENABLED", true, &errs)

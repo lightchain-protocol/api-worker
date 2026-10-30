@@ -6,7 +6,7 @@ A worker claims jobs on-chain through sortition, runs them on your own [Ollama](
 
 ## What you need
 
-- A Linux host (amd64 or arm64) with a GPU, running Ollama. macOS builds exist too, but serving wants a Linux GPU box.
+- A Linux host (amd64 or arm64) with a GPU, running Ollama. macOS builds exist too, but serving wants a Linux GPU box. No GPU? A small VPS with an API key works too: see [Serve from an API key](#serve-from-an-api-key-instead-of-a-gpu).
 - Outbound HTTPS and WSS access.
 - Testnet LCAI: **5,000 LCAI** stake (the on-chain minimum, `AIConfig.getMinWorkerStake()`) plus a gas buffer of **50 LCAI**. `init` asks for at least **5,050 LCAI**; send about **5,060 LCAI** so the balance stays above the buffer after registering. Ask the LightChain team or the community channels for testnet LCAI.
 
@@ -31,6 +31,27 @@ ollama pull gemma4:e2b
 # a list name that is not an Ollama tag needs a local copy under that name:
 ollama pull llama3:8b && ollama cp llama3:8b llama3-8b
 ```
+
+### Serve from an API key instead of a GPU
+
+A worker can send its jobs to an OpenAI-compatible API (OpenRouter, Together, Groq, or your own vLLM server) with your own key, instead of running Ollama. Skip the `ollama pull` above, and in step 3 replace the `OLLAMA_URL` line with:
+
+```bash
+INFERENCE_BACKEND=openai
+INFERENCE_API_URL=https://openrouter.ai/api/v1
+INFERENCE_API_KEY=sk-or-v1-...
+# on-chain name = provider model id, separated by ";"
+INFERENCE_API_MODELS=gpt-oss:20b=openai/gpt-oss-20b;qwen3-vl:8b=qwen/qwen3-vl-8b-instruct
+# reasoning models need room to think before they answer
+MODEL_OPTIONS=gpt-oss:20b:num_predict=4096,think=low
+```
+
+- `SUPPORTED_MODELS` still lists the on-chain names. A name missing from `INFERENCE_API_MODELS` is sent to the API unchanged.
+- **Map each name to the same open model, at the same size.** The disputer re-runs a sample of jobs on that model and compares the answers. A substitute (a bigger model, a distill, a different family) answers differently, and a worker that fails a dispute loses stake. On testnet, OpenRouter serves the same weights for `gpt-oss:20b` (`openai/gpt-oss-20b`), `gpt-oss:120b` (`openai/gpt-oss-120b`), `qwen3-vl:8b` (`qwen/qwen3-vl-8b-instruct`) and `gemma4:26b` (`google/gemma-4-26b-a4b-it`). Do not use `:free` variants: they are rate-limited and fail jobs under load.
+- Every job is sent with temperature 0 and a fixed seed, like the Ollama path. `OLLAMA_TIMEOUT`, `OLLAMA_NUM_PREDICT` (sent as `max_tokens`) and `MODEL_OPTIONS` apply to the API too. `num_ctx` and `OLLAMA_THINK` do not, because the provider sets those itself.
+- `preflight` checks that the API serves every mapped model, and runs one single-token completion to prove the key works.
+- The key stays on your host, in the `chmod 600` env file. You pay the provider for every job you serve, so check its per-token price against the model's on-chain fee before you register.
+- Your provider's terms apply to how you use your key; some restrict reselling their output.
 
 ## 3. Write the config file
 

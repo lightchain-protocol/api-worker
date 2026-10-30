@@ -1,6 +1,6 @@
 # LightChain worker
 
-The worker serves AI inference on LightChain. It claims sessions through on-chain sortition, runs each job on a local Ollama, streams the tokens to the consumer, and settles the result on-chain as an EIP-4844 blob.
+The worker serves AI inference on LightChain. It claims sessions through on-chain sortition, runs each job on a local Ollama (or, with `INFERENCE_BACKEND=openai`, on an OpenAI-compatible API with the operator's own key), streams the tokens to the consumer, and settles the result on-chain as an EIP-4844 blob.
 
 ## Run a worker
 

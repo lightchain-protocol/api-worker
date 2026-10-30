@@ -16,6 +16,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/lightchain/worker/internal/chain"
+	"github.com/lightchain/worker/internal/ollama"
+	"github.com/lightchain/worker/internal/openai"
 )
 
 // PreflightChain is the read-only chain surface the preflight needs.
@@ -102,6 +104,10 @@ type PreflightHandler struct {
 	BeaconURL string       // "" = skip
 	HTTP      *http.Client // nil = 10 s default
 
+	// InferenceAPI replaces the Ollama probe for an INFERENCE_BACKEND=openai
+	// worker. nil = probe Ollama.
+	InferenceAPI *openai.Client
+
 	Now func() time.Time // nil = time.Now
 	Out io.Writer
 }
@@ -137,7 +143,11 @@ func (h *PreflightHandler) Run(ctx context.Context) bool {
 		r.skip("chain", "registration, stake, model checks need a working RPC")
 	}
 	h.checkGateway(ctx, r)
-	h.checkOllama(ctx, r)
+	if h.InferenceAPI != nil {
+		h.checkInferenceAPI(ctx, r)
+	} else {
+		h.checkOllama(ctx, r)
+	}
 	h.checkBeacon(ctx, r)
 
 	fmt.Fprintf(h.Out, "preflight: %d passed, %d warnings, %d failed\n", r.passed, r.warned, r.fail)
@@ -413,6 +423,28 @@ func (h *PreflightHandler) checkOllama(ctx context.Context, r *report) {
 	if missing == 0 {
 		r.pass("ollama", "%d model(s) present at %s", len(h.ModelNames), h.OllamaURL)
 	}
+}
+
+// checkInferenceAPI confirms the API serves every model and that the key
+// works. /models is public on OpenRouter, so the key is proven with one
+// single-token completion; that costs a fraction of a cent.
+func (h *PreflightHandler) checkInferenceAPI(ctx context.Context, r *report) {
+	if err := h.InferenceAPI.VerifyModels(ctx, h.ModelNames); err != nil {
+		r.failf("api", "%v", err)
+		return
+	}
+	if len(h.ModelNames) == 0 {
+		r.skip("api", "SUPPORTED_MODELS is empty")
+		return
+	}
+	name := h.ModelNames[0]
+	probe := h.InferenceAPI.WithOverrides(func(o *ollama.ClientOptions) { o.NumPredict = 1 })
+	// A reasoning model can spend its one token thinking; the key still worked.
+	if _, err := probe.Chat(ctx, name, []ollama.ChatMessage{{Role: "user", Content: "Say OK."}}); err != nil && !errors.Is(err, ollama.ErrEmptyGeneration) {
+		r.failf("api", "test completion for %s failed: %v", name, err)
+		return
+	}
+	r.pass("api", "%d model(s) served, key accepted", len(h.ModelNames))
 }
 
 func (h *PreflightHandler) checkBeacon(ctx context.Context, r *report) {

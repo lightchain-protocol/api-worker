@@ -45,6 +45,11 @@ type RegistrationConfig struct {
 	OllamaURL    string
 	BeaconAPIURL string
 
+	// InferenceBackend and InferenceAPI mirror the sidecar's, so preflight
+	// and watch probe the API an "openai" worker serves from instead of Ollama.
+	InferenceBackend string
+	InferenceAPI     InferenceAPI
+
 	// DrainTTLOverride is parsed from LIGHTCHAIN_DRAIN_TTL. When > 0 it
 	// is used as the drain marker TTL, bypassing the on-chain dispute
 	// window lookup. Both SIGTERM-driven (sidecar) and CLI-driven drain
@@ -145,6 +150,8 @@ func LoadRegistration() (*RegistrationConfig, error) {
 			}
 		}
 	}
+
+	cfg.InferenceBackend, cfg.InferenceAPI = loadInferenceBackend(cfg.SupportedModels, &errs)
 
 	// WorkerStake — optional; nil means auto-query
 	if stakeStr := os.Getenv("WORKER_STAKE"); stakeStr != "" {

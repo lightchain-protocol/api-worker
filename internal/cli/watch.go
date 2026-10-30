@@ -63,7 +63,7 @@ type WatchHandler struct {
 	ChainID    int64
 
 	LivenessURL string // the worker's /healthz; "" = skip
-	OllamaURL   string
+	OllamaURL   string // "" = skip, as for an INFERENCE_BACKEND=openai worker
 	// Heartbeat is nil for the gateway profiles, which heartbeat through
 	// the worker-gateway instead of Redis.
 	Heartbeat       HeartbeatReader
@@ -139,7 +139,9 @@ func (h *WatchHandler) Tick(ctx context.Context) {
 	if h.Heartbeat != nil {
 		h.observe(ctx, "heartbeat", h.checkHeartbeat(checkCtx))
 	}
-	h.observe(ctx, "ollama", h.probe(checkCtx, strings.TrimRight(h.OllamaURL, "/")+"/api/tags"))
+	if h.OllamaURL != "" {
+		h.observe(ctx, "ollama", h.probe(checkCtx, strings.TrimRight(h.OllamaURL, "/")+"/api/tags"))
+	}
 
 	findings, err := h.chainFindings(checkCtx)
 	if err != nil {

@@ -19,7 +19,7 @@ var ErrPublicOutputDisabled = errors.New("public output is disabled on this work
 // publicJob is what stage 5 and stage 6 need for an envelope v4 public-output
 // job: the pinned inference client and the hashes that go into R.
 type publicJob struct {
-	client     *ollama.OllamaClient
+	client     configuredInferenceClient
 	modelName  string
 	params     promptenv.Params
 	hasFormat  bool
@@ -51,10 +51,6 @@ func (h *JobHandler) preparePublicJob(
 	case h.cfg.PublicMaxNumPredict > 0 && env.Params.NumPredict > h.cfg.PublicMaxNumPredict:
 		return nil, fmt.Errorf("numPredict %d exceeds this worker's limit %d", env.Params.NumPredict, h.cfg.PublicMaxNumPredict)
 	}
-	oc, ok := h.ollamaClient.(overridingInferenceClient)
-	if !ok {
-		return nil, errors.New("the inference client cannot pin generation parameters")
-	}
 	format, err := env.CanonicalFormat()
 	if err != nil {
 		return nil, fmt.Errorf("format: %w", err)
@@ -65,7 +61,7 @@ func (h *JobHandler) preparePublicJob(
 	}
 
 	params := *env.Params
-	client := oc.WithOverrides(func(o *ollama.ClientOptions) {
+	client, ok := withOverrides(h.ollamaClient, func(o *ollama.ClientOptions) {
 		// Exactly the profile R echoes (draft 04 §4.2): the envelope's
 		// sizes, greedy decoding, the fixed seed, no thinking. Operator
 		// MODEL_OPTIONS do not apply to a public job.
@@ -81,6 +77,9 @@ func (h *JobHandler) preparePublicJob(
 			o.Format = nil
 		}
 	})
+	if !ok {
+		return nil, errors.New("the inference client cannot pin generation parameters")
+	}
 	return &publicJob{
 		client:     client,
 		modelName:  modelName,
