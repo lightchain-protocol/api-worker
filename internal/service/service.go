@@ -35,6 +35,7 @@ import (
 	"github.com/lightchain/worker/internal/keystore"
 	"github.com/lightchain/worker/internal/metrics"
 	"github.com/lightchain/worker/internal/ollama"
+	"github.com/lightchain/worker/internal/openai"
 	"github.com/lightchain/worker/internal/pipeline"
 	"github.com/lightchain/worker/internal/registration"
 	"github.com/lightchain/worker/internal/release"
@@ -284,25 +285,39 @@ func New(cfg *config.Config) (*Service, error) {
 		return nil, fmt.Errorf("create session key store: %w", err)
 	}
 
-	// Ollama client. keep_alive and the options object ride in every
-	// request body, so they configure any Ollama instance the worker talks
-	// to without operator action on that host.
-	ollamaClient := ollama.NewOllamaClientWithOptions(cfg.OllamaURL, cfg.OllamaTimeout, ollama.ClientOptions{
+	// Inference client. Ollama by default; INFERENCE_BACKEND=openai serves
+	// jobs from an OpenAI-compatible API with the operator's own key.
+	inferenceOpts := ollama.ClientOptions{
 		KeepAlive:  cfg.OllamaKeepAlive,
 		NumPredict: cfg.OllamaNumPredict,
 		NumCtx:     cfg.OllamaNumCtx,
 		Think:      ollama.ThinkSetting(cfg.OllamaThink),
-	})
-	if err := ollamaClient.VerifyModels(context.Background(), cfg.SupportedModels); err != nil {
-		logger.Warn("ollama model verification failed (non-fatal)", "error", err)
 	}
-	if cfg.OllamaReasoningNumPredict > 0 {
-		thinking, err := ollamaClient.ThinkingModels(context.Background(), cfg.SupportedModels)
-		if err != nil {
-			logger.Warn("ollama reasoning-model detection incomplete (non-fatal)", "error", err)
+	var inferenceClient pipeline.InferenceClient
+	if cfg.InferenceBackend == config.BackendOpenAI {
+		apiClient := openai.NewClient(cfg.InferenceAPI.URL, cfg.InferenceAPI.Key, cfg.InferenceAPI.Models, cfg.OllamaTimeout, inferenceOpts)
+		if err := apiClient.VerifyModels(context.Background(), cfg.SupportedModels); err != nil {
+			logger.Warn("inference API model verification failed (non-fatal)", "url", cfg.InferenceAPI.URL, "error", err)
 		}
-		cfg.ModelOptions = ollama.WithReasoningAllowance(cfg.ModelOptions, thinking, cfg.OllamaNumPredict, cfg.OllamaReasoningNumPredict)
-		logger.Info("reasoning models detected", "models", thinking, "numPredict", cfg.OllamaReasoningNumPredict)
+		logger.Info("serving jobs from an inference API", "url", cfg.InferenceAPI.URL, "models", cfg.InferenceAPI.Models)
+		inferenceClient = apiClient
+	} else {
+		// keep_alive and the options object ride in every request body, so
+		// they configure any Ollama instance the worker talks to without
+		// operator action on that host.
+		ollamaClient := ollama.NewOllamaClientWithOptions(cfg.OllamaURL, cfg.OllamaTimeout, inferenceOpts)
+		if err := ollamaClient.VerifyModels(context.Background(), cfg.SupportedModels); err != nil {
+			logger.Warn("ollama model verification failed (non-fatal)", "error", err)
+		}
+		if cfg.OllamaReasoningNumPredict > 0 {
+			thinking, err := ollamaClient.ThinkingModels(context.Background(), cfg.SupportedModels)
+			if err != nil {
+				logger.Warn("ollama reasoning-model detection incomplete (non-fatal)", "error", err)
+			}
+			cfg.ModelOptions = ollama.WithReasoningAllowance(cfg.ModelOptions, thinking, cfg.OllamaNumPredict, cfg.OllamaReasoningNumPredict)
+			logger.Info("reasoning models detected", "models", thinking, "numPredict", cfg.OllamaReasoningNumPredict)
+		}
+		inferenceClient = ollamaClient
 	}
 
 	// Blob fetcher + submitter (mode-dependent)
@@ -510,7 +525,7 @@ func New(cfg *config.Config) (*Service, error) {
 		blobFetcher,
 		blobSubmitter,
 		sessionKeyStore,
-		ollamaClient,
+		inferenceClient,
 		redisClient,
 		signingKey,
 		ecdhKey,
@@ -585,7 +600,7 @@ func New(cfg *config.Config) (*Service, error) {
 			blobFetcher,
 			blobSubmitter,
 			sessionKeyStore,
-			ollamaClient,
+			inferenceClient,
 			redisClient,
 			signingKey,
 			ecdhKey,

@@ -82,7 +82,7 @@ func runWatch() {
 		WorkerAddr:      workerAddr,
 		ChainID:         cfg.ChainID,
 		LivenessURL:     "http://" + wcfg.MetricsAddr + "/healthz",
-		OllamaURL:       cfg.OllamaURL,
+		OllamaURL:       ollamaURL(cfg),
 		HeartbeatMaxAge: heartbeat.KeyTTL(wcfg.HeartbeatInterval),
 		WebhookURL:      wcfg.WebhookURL,
 		Interval:        wcfg.Interval,

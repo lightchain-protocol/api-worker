@@ -1,0 +1,263 @@
+package openai
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/lightchain/worker/internal/ollama"
+)
+
+const testKey = "sk-test"
+
+func newTestClient(t *testing.T, handler http.HandlerFunc, opts ollama.ClientOptions) *Client {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return NewClient(srv.URL+"/v1/", testKey, map[string]string{"gpt-oss:20b": "openai/gpt-oss-20b"}, 5*time.Second, opts)
+}
+
+func decodeRequest(t *testing.T, r *http.Request) map[string]any {
+	t.Helper()
+	var body map[string]any
+	require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+	return body
+}
+
+func writeSSE(w http.ResponseWriter, events ...string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	for _, e := range events {
+		_, _ = fmt.Fprintf(w, "%s\n\n", e)
+	}
+}
+
+func TestChat_SendsMappedModelKeyAndDeterministicOptions(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
+		assert.Equal(t, "Bearer "+testKey, r.Header.Get("Authorization"))
+		body := decodeRequest(t, r)
+		assert.Equal(t, "openai/gpt-oss-20b", body["model"])
+		assert.Equal(t, false, body["stream"])
+		assert.InDelta(t, 0.0, body["temperature"], 0)
+		assert.InDelta(t, 42.0, body["seed"], 0)
+		assert.InDelta(t, 256.0, body["max_tokens"], 0)
+		assert.Equal(t, "low", body["reasoning_effort"])
+		assert.NotContains(t, body, "stream_options")
+		messages := body["messages"].([]any)
+		require.Len(t, messages, 2)
+		assert.Equal(t, map[string]any{"role": "user", "content": "hi"}, messages[1])
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"hello","reasoning":"thought"},"finish_reason":"stop"}]}`)
+	}, ollama.ClientOptions{NumPredict: 256, ThinkLevel: "low"})
+
+	got, err := client.Chat(context.Background(), "gpt-oss:20b", []ollama.ChatMessage{
+		{Role: "system", Content: "be brief"},
+		{Role: "user", Content: "hi", Thinking: "never sent"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "hello", got)
+}
+
+func TestChat_UnmappedModelIsSentAsIs(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "llama3.2:3b", decodeRequest(t, r)["model"])
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}, ollama.ClientOptions{})
+
+	_, err := client.Generate(context.Background(), "llama3.2:3b", "hi")
+	require.NoError(t, err)
+}
+
+func TestChat_UnlimitedNumPredictOmitsMaxTokens(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.NotContains(t, decodeRequest(t, r), "max_tokens")
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}, ollama.ClientOptions{NumPredict: -1})
+
+	_, err := client.Generate(context.Background(), "m", "hi")
+	require.NoError(t, err)
+}
+
+func TestChat_EmptyAnswerIsErrEmptyGeneration(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"","reasoning_content":"all thinking"}}]}`)
+	}, ollama.ClientOptions{})
+
+	_, err := client.Chat(context.Background(), "m", []ollama.ChatMessage{{Role: "user", Content: "hi"}})
+	require.ErrorIs(t, err, ollama.ErrEmptyGeneration)
+	assert.Contains(t, err.Error(), "reasoning")
+}
+
+func TestChat_HTTPErrorQuotesBodyButNotKey(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = fmt.Fprint(w, `{"error":{"message":"No auth credentials found","code":401}}`+strings.Repeat("x", 2000))
+	}, ollama.ClientOptions{})
+
+	_, err := client.Chat(context.Background(), "m", []ollama.ChatMessage{{Role: "user", Content: "hi"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "status 401")
+	assert.Contains(t, err.Error(), "No auth credentials found")
+	assert.NotContains(t, err.Error(), testKey)
+	assert.Less(t, len(err.Error()), errorBodyLimit+100)
+}
+
+func TestChat_ProviderErrorInOKBody(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"error":{"message":"rate limited","code":429}}`)
+	}, ollama.ClientOptions{})
+
+	_, err := client.Chat(context.Background(), "m", []ollama.ChatMessage{{Role: "user", Content: "hi"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rate limited")
+}
+
+func TestChatStream_AccumulatesAnswerAndSeparatesReasoning(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		body := decodeRequest(t, r)
+		assert.Equal(t, true, body["stream"])
+		assert.Equal(t, map[string]any{"include_usage": true}, body["stream_options"])
+		writeSSE(w,
+			": OPENROUTER PROCESSING",
+			`data: {"choices":[{"delta":{"reasoning":"let me "}}]}`,
+			`data: {"choices":[{"delta":{"reasoning_content":"think"}}]}`,
+			`data: {"choices":[{"delta":{"content":"Hel"}}]}`,
+			`data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}`,
+			`data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":7}}`,
+			"data: [DONE]",
+		)
+	}, ollama.ClientOptions{})
+
+	var tokens, thinking []string
+	got, stats, err := client.ChatStream(context.Background(), "m", []ollama.ChatMessage{{Role: "user", Content: "hi"}}, ollama.StreamHandlers{
+		OnToken:    func(d string) error { tokens = append(tokens, d); return nil },
+		OnThinking: func(d string) error { thinking = append(thinking, d); return nil },
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Hello", got)
+	assert.Equal(t, []string{"Hel", "lo"}, tokens)
+	assert.Equal(t, []string{"let me ", "think"}, thinking)
+	assert.Equal(t, 12, stats.PromptTokens)
+	assert.Equal(t, 7, stats.EvalTokens)
+	assert.Equal(t, len("let me think"), stats.ThinkingBytes)
+	assert.Positive(t, stats.TotalDuration)
+}
+
+func TestChatStream_FinishReasonWithoutDoneIsComplete(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w, `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"length"}]}`)
+	}, ollama.ClientOptions{})
+
+	got, _, err := client.ChatStream(context.Background(), "m", []ollama.ChatMessage{{Role: "user", Content: "hi"}}, ollama.StreamHandlers{})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", got)
+}
+
+func TestChatStream_TruncatedStreamFails(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w, `data: {"choices":[{"delta":{"content":"half an ans"}}]}`)
+	}, ollama.ClientOptions{})
+
+	_, _, err := client.ChatStream(context.Background(), "m", []ollama.ChatMessage{{Role: "user", Content: "hi"}}, ollama.StreamHandlers{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ended before")
+}
+
+func TestChatStream_MidStreamErrorFails(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w,
+			`data: {"choices":[{"delta":{"content":"par"}}]}`,
+			`data: {"error":{"message":"upstream overloaded","code":502}}`,
+		)
+	}, ollama.ClientOptions{})
+
+	_, _, err := client.ChatStream(context.Background(), "m", []ollama.ChatMessage{{Role: "user", Content: "hi"}}, ollama.StreamHandlers{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "upstream overloaded")
+}
+
+func TestChatStream_CallbackErrorAborts(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w, `data: {"choices":[{"delta":{"content":"a"}}]}`, "data: [DONE]")
+	}, ollama.ClientOptions{})
+
+	stop := errors.New("consumer gone")
+	_, _, err := client.ChatStream(context.Background(), "m", []ollama.ChatMessage{{Role: "user", Content: "hi"}}, ollama.StreamHandlers{
+		OnToken: func(string) error { return stop },
+	})
+	require.ErrorIs(t, err, stop)
+}
+
+func TestGenerateStream_SendsImagesAsDataURLs(t *testing.T) {
+	t.Parallel()
+	png := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n" + strings.Repeat("\x00", 32)))
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		messages := decodeRequest(t, r)["messages"].([]any)
+		content := messages[0].(map[string]any)["content"].([]any)
+		require.Len(t, content, 2)
+		assert.Equal(t, map[string]any{"type": "text", "text": "what is this"}, content[0])
+		image := content[1].(map[string]any)
+		assert.Equal(t, "image_url", image["type"])
+		assert.Equal(t, "data:image/png;base64,"+png, image["image_url"].(map[string]any)["url"])
+		writeSSE(w, `data: {"choices":[{"delta":{"content":"a logo"},"finish_reason":"stop"}]}`)
+	}, ollama.ClientOptions{})
+
+	got, _, err := client.GenerateStream(context.Background(), "m", "what is this", []string{png}, ollama.StreamHandlers{})
+	require.NoError(t, err)
+	assert.Equal(t, "a logo", got)
+}
+
+func TestWithOverrides_FormatBecomesResponseFormat(t *testing.T) {
+	t.Parallel()
+	var formats []any
+	base := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		formats = append(formats, decodeRequest(t, r)["response_format"])
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"{}"}}]}`)
+	}, ollama.ClientOptions{})
+
+	schema := json.RawMessage(`{"type":"object"}`)
+	for _, format := range []any{"json", json.RawMessage(`"json"`), schema} {
+		client := base.WithOverrides(func(o *ollama.ClientOptions) { o.Format = format })
+		_, err := client.Generate(context.Background(), "m", "hi")
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []any{
+		map[string]any{"type": "json_object"},
+		map[string]any{"type": "json_object"},
+		map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": "response", "schema": map[string]any{"type": "object"}}},
+	}, formats)
+	assert.Nil(t, base.Options().Format, "WithOverrides must not mutate the shared client")
+}
+
+func TestVerifyModels(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/models", r.URL.Path)
+		_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/gpt-oss-20b"},{"id":"qwen/qwen3-8b"}]}`)
+	}, ollama.ClientOptions{})
+
+	require.NoError(t, client.VerifyModels(context.Background(), []string{"gpt-oss:20b", "qwen/qwen3-8b"}))
+	err := client.VerifyModels(context.Background(), []string{"gpt-oss:20b", "llama3.2:3b"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "llama3.2:3b (as llama3.2:3b)")
+}
