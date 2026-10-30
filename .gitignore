@@ -28,3 +28,8 @@ go.work.sum
 
 # Release artifacts
 /dist/
+
+# operator secrets and state from api-worker.env.example
+.env
+data/
+/lightchain-worker
