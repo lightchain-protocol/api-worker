@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -100,4 +101,38 @@ func TestPreflightRoutePins(t *testing.T) {
 		"[WARN] pins       gpt-oss:120b not pinned to a provider")
 	// a self-hosted server has no providers to pin
 	assert.Empty(t, run("http://127.0.0.1:8000/v1", []string{"gpt-oss:120b"}))
+}
+
+// TestPreflightInferenceAPI_SendsTheJobsOptions: the test completion carries
+// the model's MODEL_OPTIONS (a pinned provider must honour every parameter a
+// job sends), capped at one token.
+func TestPreflightInferenceAPI_SendsTheJobsOptions(t *testing.T) {
+	t.Parallel()
+	var body map[string]any
+	srv := httptest.NewServer(modelsAnd(func(w http.ResponseWriter) {
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"OK"}}]}`)
+	}))
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		}
+		modelsAnd(func(w http.ResponseWriter) {
+			_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"OK"}}]}`)
+		})(w, r)
+	})
+	t.Cleanup(srv.Close)
+
+	temp := 0.3
+	var out bytes.Buffer
+	h := &PreflightHandler{
+		ModelNames: []string{"gpt-oss:20b"},
+		InferenceAPI: openai.NewClient(srv.URL, "sk-test", map[string]inferenceapi.Route{"gpt-oss:20b": {Model: "openai/gpt-oss-20b"}},
+			time.Second, ollama.ClientOptions{NumPredict: 1024, Think: ollama.ThinkSetting(false)}),
+		ModelOptions: map[string]ollama.ClientOptions{"gpt-oss:20b": {NumPredict: 4096, ThinkLevel: "low", Temperature: &temp}},
+	}
+	h.checkInferenceAPI(context.Background(), &report{out: &out})
+	assert.Contains(t, out.String(), "[PASS] api")
+	assert.InDelta(t, 1.0, body["max_tokens"], 0, "one token, whatever num_predict says")
+	assert.Equal(t, "low", body["reasoning_effort"])
+	assert.InDelta(t, 0.3, body["temperature"], 0)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -50,4 +51,28 @@ func TestEnsurePrices_ReadFailureSendsNothing(t *testing.T) {
 	f := &fakePriceClient{prices: map[[32]byte]*big.Int{}, readErr: errors.New("rpc down")}
 	EnsurePrices(context.Background(), f, testAddr, map[string]*big.Int{"gpt-oss:20b": big.NewInt(1)}, newLogger())
 	assert.Empty(t, f.sets)
+}
+
+// deadlineClient records each SetWorkerPrice call's deadline.
+type deadlineClient struct {
+	fakePriceClient
+	deadlines []time.Time
+}
+
+func (d *deadlineClient) SetWorkerPrice(ctx context.Context, id [32]byte, price *big.Int) error {
+	dl, _ := ctx.Deadline()
+	d.deadlines = append(d.deadlines, dl)
+	return d.fakePriceClient.SetWorkerPrice(ctx, id, price)
+}
+
+func TestEnsurePrices_EachModelGetsItsOwnDeadline(t *testing.T) {
+	d := &deadlineClient{fakePriceClient: fakePriceClient{prices: map[[32]byte]*big.Int{}}}
+	start := time.Now()
+	EnsurePrices(context.Background(), d, testAddr, map[string]*big.Int{
+		"a": big.NewInt(1), "b": big.NewInt(2),
+	}, newLogger())
+	assert.Len(t, d.deadlines, 2)
+	for _, dl := range d.deadlines {
+		assert.WithinDuration(t, start.Add(priceTimeout), dl, 5*time.Second)
+	}
 }

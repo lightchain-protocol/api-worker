@@ -336,3 +336,25 @@ func TestMonitor_emit_ProbeReplacesOllamaCheck(t *testing.T) {
 		})
 	}
 }
+
+// TestMonitor_emit_HungProbeLeavesRoomForTheWrite: at startup the whole
+// heartbeat write has 5s (startupHeartbeatTimeout). An API that never answers
+// must be reported unreachable within that budget, not fail the write.
+func TestMonitor_emit_HungProbeLeavesRoomForTheWrite(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	m, redisClient := newTestMonitor(t, mr, "http://127.0.0.1:1")
+	m.cfg.Probe = func(ctx context.Context) error {
+		<-ctx.Done() // blackholed connect
+		return ctx.Err()
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	require.NoError(t, m.emit(ctx))
+	assert.Less(t, time.Since(start), 3*time.Second)
+	got, err := redisClient.HGet(t.Context(), pkgtypes.HeartbeatRedisKey(testWorkerAddr), pkgtypes.HBFieldOllamaStatus).Result()
+	require.NoError(t, err)
+	assert.Equal(t, OllamaStatusUnreachable, got)
+}

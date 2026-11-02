@@ -50,6 +50,12 @@ func TestLoad_WorkerPrices(t *testing.T) {
 		"gpt-oss:20b": big.NewInt(2_000_000_000_000_000),
 		"qwen3-vl:8b": big.NewInt(0),
 	}, cfg.WorkerPrices)
+
+	// the on-chain maximum itself is accepted
+	t.Setenv("WORKER_PRICES", "gpt-oss:20b=79228162514264337593543950335")
+	cfg, err = Load()
+	require.NoError(t, err)
+	assert.Equal(t, maxWorkerPrice, cfg.WorkerPrices["gpt-oss:20b"])
 }
 
 func TestLoad_WorkerPricesErrors(t *testing.T) {
@@ -58,6 +64,7 @@ func TestLoad_WorkerPricesErrors(t *testing.T) {
 		"negative":     {"llama3-8b=-1", `WORKER_PRICES: malformed entry "llama3-8b=-1"`},
 		"unsupported":  {"gpt-4o=1", `WORKER_PRICES: model "gpt-4o" is not in SUPPORTED_MODELS`},
 		"duplicate":    {"llama3-8b=1;llama3-8b=2", `WORKER_PRICES: duplicate entry for model "llama3-8b"`},
+		"above uint96": {"llama3-8b=79228162514264337593543950336", `WORKER_PRICES: llama3-8b: price 79228162514264337593543950336 wei is above the on-chain maximum 79228162514264337593543950335 (2^96-1)`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			validEnv(t)

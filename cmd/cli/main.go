@@ -457,7 +457,13 @@ func newPreflightHandler(
 		Out:         os.Stdout,
 	}
 	if cfg.InferenceBackend == config.BackendOpenAI {
-		h.InferenceAPI = openai.NewClient(cfg.InferenceAPI.URL, cfg.InferenceAPI.Key, cfg.InferenceAPI.Models, 30*time.Second, ollama.ClientOptions{})
+		// The options jobs are sent with (service.go), so the test
+		// completion carries the same parameters.
+		h.InferenceAPI = openai.NewClient(cfg.InferenceAPI.URL, cfg.InferenceAPI.Key, cfg.InferenceAPI.Models, 30*time.Second, ollama.ClientOptions{
+			NumPredict: cfg.OllamaNumPredict,
+			Think:      ollama.ThinkSetting(cfg.OllamaThink),
+		})
+		h.ModelOptions = cfg.ModelOptions
 	}
 	if cfg.WorkerGatewayURL != "" {
 		h.Gateway = gateway.NewClient(cfg.WorkerGatewayURL, signingKey, logger)

@@ -443,20 +443,7 @@ func (h *JobHandler) inferenceClientFor(logger *slog.Logger, modelName string) (
 	if !ok {
 		return h.ollamaClient, report(h.ollamaClient), false
 	}
-	client, ok := withOverrides(h.ollamaClient, func(o *ollama.ClientOptions) {
-		if override.NumPredict != 0 {
-			o.NumPredict = override.NumPredict
-		}
-		if override.NumCtx != 0 {
-			o.NumCtx = override.NumCtx
-		}
-		if override.Temperature != nil {
-			o.Temperature = override.Temperature
-		}
-		if override.ThinkLevel != "" {
-			o.ThinkLevel = override.ThinkLevel
-		}
-	})
+	client, ok := withOverrides(h.ollamaClient, func(o *ollama.ClientOptions) { o.Override(override) })
 	if !ok {
 		logger.Warn("MODEL_OPTIONS entry configured but the inference client cannot apply overrides; running with process defaults",
 			"stage", "inference",

@@ -104,8 +104,12 @@ type PreflightHandler struct {
 	HTTP      *http.Client // nil = 10 s default
 
 	// InferenceAPI replaces the Ollama probe for an INFERENCE_BACKEND=openai
-	// worker. nil = probe Ollama.
+	// worker. nil = probe Ollama. It must carry the options jobs are sent
+	// with, and ModelOptions the worker's MODEL_OPTIONS: a pinned route
+	// requires its provider to honour every parameter in the request, so
+	// only a request shaped like a job's proves the route serves jobs.
 	InferenceAPI *openai.Client
+	ModelOptions map[string]ollama.ClientOptions
 
 	Now func() time.Time // nil = time.Now
 	Out io.Writer
@@ -425,8 +429,12 @@ func (h *PreflightHandler) checkInferenceAPI(ctx context.Context, r *report) {
 		r.skip("api", "SUPPORTED_MODELS is empty")
 		return
 	}
-	probe := h.InferenceAPI.WithOverrides(func(o *ollama.ClientOptions) { o.NumPredict = 1 })
 	for _, name := range h.ModelNames {
+		// The job's own options, capped at one token.
+		probe := h.InferenceAPI.WithOverrides(func(o *ollama.ClientOptions) {
+			o.Override(h.ModelOptions[name])
+			o.NumPredict = 1
+		})
 		// A reasoning model can spend its one token thinking; the key still worked.
 		if _, err := probe.Chat(ctx, name, []ollama.ChatMessage{{Role: "user", Content: "Say OK."}}); err != nil && !errors.Is(err, ollama.ErrEmptyGeneration) {
 			r.failf("api", "test completion for %s (%s) failed: %v", name, h.InferenceAPI.Route(name), err)

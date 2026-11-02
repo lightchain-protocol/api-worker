@@ -105,10 +105,15 @@ func isKnown(known map[string]struct{}, name string) bool {
 	return ok
 }
 
+// maxWorkerPrice is the highest price SessionManager.setWorkerPrice accepts
+// (type(uint96).max): a delegated job's fee is recorded as a uint96.
+var maxWorkerPrice = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 96), big.NewInt(1))
+
 // parseWorkerPrices parses WORKER_PRICES, "name=wei;name2=wei2": the per-job
 // price this worker asks for a SUPPORTED_MODELS model, in wei. A model with
 // no entry is priced at the model's governance fee. Prices are integers in
-// wei, as SessionManager.setWorkerPrice takes them; 0 clears a price.
+// wei, as SessionManager.setWorkerPrice takes them, at most 2^96-1; 0 clears
+// a price.
 func parseWorkerPrices(raw string, supported []string, errs *[]string) map[string]*big.Int {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -130,6 +135,8 @@ func parseWorkerPrices(raw string, supported []string, errs *[]string) map[strin
 		switch {
 		case !found || name == "" || !ok || price.Sign() < 0:
 			*errs = append(*errs, fmt.Sprintf("WORKER_PRICES: malformed entry %q (want name=wei)", entry))
+		case price.Cmp(maxWorkerPrice) > 0:
+			*errs = append(*errs, fmt.Sprintf("WORKER_PRICES: %s: price %s wei is above the on-chain maximum %s (2^96-1)", name, price, maxWorkerPrice))
 		case !isKnown(known, name):
 			*errs = append(*errs, fmt.Sprintf("WORKER_PRICES: model %q is not in SUPPORTED_MODELS", name))
 		case out[name] != nil:

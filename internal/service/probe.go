@@ -12,23 +12,25 @@ import (
 // reused for this long.
 const apiProbeInterval = time.Minute
 
-// cachedProbe wraps probe so it runs at most once per ttl; calls in between
-// return the last result. A failed probe is cached too: the heartbeat then
-// reports the API unreachable until the next check, not on every other tick.
+// cachedProbe wraps probe so a success is reused for ttl. A failure is not
+// cached: the next call checks again, so a blip (or a slow first check at
+// startup) reports the API unreachable for one heartbeat, not for ttl.
 func cachedProbe(ttl time.Duration, probe func(context.Context) error) func(context.Context) error {
 	var (
-		mu      sync.Mutex
-		checked time.Time
-		last    error
+		mu sync.Mutex
+		ok time.Time // last success; zero = none, or the last check failed
 	)
 	return func(ctx context.Context) error {
 		mu.Lock()
 		defer mu.Unlock()
-		if !checked.IsZero() && time.Since(checked) < ttl {
-			return last
+		if !ok.IsZero() && time.Since(ok) < ttl {
+			return nil
 		}
-		last = probe(ctx)
-		checked = time.Now()
-		return last
+		if err := probe(ctx); err != nil {
+			ok = time.Time{}
+			return err
+		}
+		ok = time.Now()
+		return nil
 	}
 }

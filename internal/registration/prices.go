@@ -5,10 +5,16 @@ import (
 	"log/slog"
 	"math/big"
 	"sort"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 )
+
+// priceTimeout bounds one model's declaration: the read, and the tx with its
+// wait until mined. Each model gets its own, so a slow block cannot use up
+// the time of the models after it.
+const priceTimeout = 30 * time.Second
 
 // PriceClient is the chain surface EnsurePrices needs (SessionManager).
 type PriceClient interface {
@@ -31,20 +37,27 @@ func EnsurePrices(ctx context.Context, client PriceClient, worker common.Address
 	}
 	sort.Strings(names) // deterministic tx order
 	for _, name := range names {
-		want := prices[name]
-		modelID := crypto.Keccak256Hash([]byte(name))
-		current, err := client.GetWorkerPrice(ctx, worker, modelID)
-		if err != nil {
-			logger.Warn("worker price read failed; skipping declaration", "model", name, "error", err)
-			continue
-		}
-		if current.Cmp(want) == 0 {
-			continue
-		}
-		if err := client.SetWorkerPrice(ctx, modelID, want); err != nil {
-			logger.Warn("setWorkerPrice failed", "model", name, "price", want.String(), "error", err)
-			continue
-		}
-		logger.Info("declared worker price on-chain", "model", name, "priceWei", want.String(), "previousWei", current.String())
+		ensurePrice(ctx, client, worker, name, prices[name], logger)
 	}
+}
+
+func ensurePrice(ctx context.Context, client PriceClient, worker common.Address, name string, want *big.Int, logger *slog.Logger) {
+	ctx, cancel := context.WithTimeout(ctx, priceTimeout)
+	defer cancel()
+	modelID := crypto.Keccak256Hash([]byte(name))
+	current, err := client.GetWorkerPrice(ctx, worker, modelID)
+	if err != nil {
+		logger.Warn("worker price read failed; skipping declaration", "model", name, "error", err)
+		return
+	}
+	if current.Cmp(want) == 0 {
+		return
+	}
+	if err := client.SetWorkerPrice(ctx, modelID, want); err != nil {
+		// A tx broadcast before the deadline may still land; the next start
+		// reads the price back and only resends if it did not.
+		logger.Warn("setWorkerPrice failed or not confirmed", "model", name, "price", want.String(), "error", err)
+		return
+	}
+	logger.Info("declared worker price on-chain", "model", name, "priceWei", want.String(), "previousWei", current.String())
 }

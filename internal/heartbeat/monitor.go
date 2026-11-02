@@ -222,9 +222,10 @@ func KeyTTL(interval time.Duration) time.Duration {
 	return 3 * interval
 }
 
-// probeTimeout bounds a MonitorConfig.Probe call. A hosted API answers
-// slower than a local Ollama, so it gets more than the 2s Ollama check.
-const probeTimeout = 5 * time.Second
+// probeTimeout bounds a MonitorConfig.Probe call, as the Ollama check is
+// bounded at 2s: it runs inside the heartbeat write's context, and at startup
+// that whole write has 5s, so a hung API must leave room for Redis.
+const probeTimeout = 2 * time.Second
 
 // checkOllama performs a GET /api/tags to the Ollama endpoint with a 2s timeout.
 // Returns "ready" on HTTP 200, "unreachable" on any error or non-200 response.

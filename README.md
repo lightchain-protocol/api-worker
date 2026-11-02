@@ -31,7 +31,7 @@ set -a; . ./.env; set +a
 
 `SUPPORTED_MODELS` lists on-chain model names. `INFERENCE_API_MODELS` gives each one a route: `name=provider-model[@provider[:quantization]]`.
 
-On OpenRouter one model id is served by several providers, at different quantizations and on different engines, and OpenRouter moves requests between them. A pinned route goes to exactly one provider, never falls back to another, only to providers that honour every request parameter (the seed among them), and only to providers that do not keep prompts (`data_collection: deny`). Pin every model to the route the disputer uses as its reference: `preflight` warns about each unpinned model, and the worker logs it at startup.
+On OpenRouter one model id is served by several providers, at different quantizations and on different engines, and OpenRouter moves requests between them. A pinned route (`@provider`, optionally `:quantization`) goes to exactly one provider, never falls back to another, only to providers that honour every request parameter (the seed among them), and only to providers that do not keep prompts (`data_collection: deny`). A quantization alone (`model@:fp8`) is not a pin: OpenRouter can still pick any provider serving that precision. Pin every model to the route the disputer uses as its reference: `preflight` warns about each unpinned model, and the worker logs it at startup. `preflight` also sends one test completion per model with your job options, so a pinned provider that rejects one of them fails there, not on every job.
 
 | On-chain name | OpenRouter model |
 |---|---|
@@ -40,6 +40,8 @@ On OpenRouter one model id is served by several providers, at different quantiza
 | `qwen3-vl:8b` | `qwen/qwen3-vl-8b-instruct` |
 | `gemma4:26b` | `google/gemma-4-26b-a4b-it` |
 
+Generation options must match too. The disputer re-runs a job with its own `DISPUTER_API_NUM_PREDICT` (default 1024, the worker's `OLLAMA_NUM_PREDICT` default) and `DISPUTER_API_MODEL_OPTIONS`, which takes your `MODEL_OPTIONS` line verbatim. A worker that sends a different `max_tokens`, think level or temperature generates a different answer than the reference, and can lose a dispute although it served the right weights. Keep `OLLAMA_THINK` equal to the disputer's `DISPUTER_API_THINK` (both default to false, which turns reasoning off on OpenRouter for models without a think level).
+
 Avoid `:free` variants: they are rate-limited and fail jobs under load, and a failed job costs reputation and stake. Your provider's terms govern how you use your key.
 
 ## Pricing
@@ -47,7 +49,8 @@ Avoid `:free` variants: they are rate-limited and fail jobs under load, and a fa
 By default a worker earns the model's on-chain fee. `WORKER_PRICES` sets your own per-job price per model, in wei; the worker declares it with `SessionManager.setWorkerPrice` at startup.
 
 - A consumer's request carries a fee cap (`maxFee`). A plain `requestSession` is capped at the model's fee, so a worker priced above it can only claim requests that allow more.
-- The price is locked when the session is claimed: changing your price later does not change what an open session pays, and neither does a governance fee change.
+- Your price is locked when you claim a session: changing it later does not change what an open session pays. A session claimed at the on-chain fee (no price set) follows that fee, so a governance change applies to it as before.
+- Prices are capped at 2^96-1 wei, the largest fee a job can escrow.
 - You pay your provider per token and earn per job (80% of the fee after the dispute window). Price long-answer models with that in mind.
 
 Full details and the systemd setup: [docs/install.md](docs/install.md#serve-from-an-api-key-instead-of-a-gpu).
@@ -63,7 +66,7 @@ Full details and the systemd setup: [docs/install.md](docs/install.md#serve-from
 | `WORKER_PRICES` | `name=wei;name2=wei2`. Your per-job price per model; `0` returns a model to its on-chain fee; unlisted models are left as they are on chain |
 | `MODEL_OPTIONS` | Per-model `num_predict`, `temperature`, `think`. Reasoning models need room to think, e.g. `gpt-oss:20b:num_predict=4096,think=low` |
 
-Every request uses temperature 0 and a fixed seed. `OLLAMA_TIMEOUT` and `OLLAMA_NUM_PREDICT` (sent as `max_tokens`) apply to API workers too, and on OpenRouter `think=false` turns reasoning off. The heartbeat checks the API instead of a local Ollama.
+Every request uses temperature 0 and a fixed seed. `OLLAMA_TIMEOUT` and `OLLAMA_NUM_PREDICT` (sent as `max_tokens`) apply to API workers too, and on OpenRouter `OLLAMA_THINK=false` (the default) turns reasoning off. The Redis heartbeat checks that the API answers (its model list) instead of a local Ollama; that does not prove the key, which `preflight` does.
 
 ---
 
