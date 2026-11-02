@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightchain/pkg/inferenceapi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -24,7 +25,12 @@ func newTestClient(t *testing.T, handler http.HandlerFunc, opts ollama.ClientOpt
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	return NewClient(srv.URL+"/v1/", testKey, map[string]string{"gpt-oss:20b": "openai/gpt-oss-20b"}, 5*time.Second, opts)
+	return NewClient(srv.URL+"/v1/", testKey, testRoutes, 5*time.Second, opts)
+}
+
+var testRoutes = map[string]inferenceapi.Route{
+	"gpt-oss:20b":  {Model: "openai/gpt-oss-20b"},
+	"gpt-oss:120b": {Model: "openai/gpt-oss-120b", Provider: "deepinfra", Quantization: "fp4"},
 }
 
 func decodeRequest(t *testing.T, r *http.Request) map[string]any {
@@ -66,6 +72,52 @@ func TestChat_SendsMappedModelKeyAndDeterministicOptions(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "hello", got)
+}
+
+func TestChat_UnpinnedRouteSendsNoProviderObject(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		body := decodeRequest(t, r)
+		assert.NotContains(t, body, "provider")
+		assert.NotContains(t, body, "reasoning", "only OpenRouter takes the reasoning object")
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}, ollama.ClientOptions{Think: ollama.ThinkSetting(false)})
+
+	_, err := client.Generate(context.Background(), "gpt-oss:20b", "hi")
+	require.NoError(t, err)
+}
+
+func TestChat_PinnedRouteSendsProviderObject(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		body := decodeRequest(t, r)
+		assert.Equal(t, "openai/gpt-oss-120b", body["model"])
+		assert.Equal(t, map[string]any{
+			"order":              []any{"deepinfra"},
+			"allow_fallbacks":    false,
+			"quantizations":      []any{"fp4"},
+			"require_parameters": true,
+			"data_collection":    "deny",
+		}, body["provider"])
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}, ollama.ClientOptions{})
+
+	_, err := client.Generate(context.Background(), "gpt-oss:120b", "hi")
+	require.NoError(t, err)
+}
+
+func TestRequest_ThinkFalseTurnsReasoningOffOnOpenRouter(t *testing.T) {
+	t.Parallel()
+	off := ollama.ClientOptions{Think: ollama.ThinkSetting(false)}
+	or := NewClient("https://openrouter.ai/api/v1", "", testRoutes, time.Second, off)
+	assert.Equal(t, &reasoning{Enabled: false}, or.request("gpt-oss:20b", nil, false).Reasoning)
+
+	// a think level is sent instead, as Ollama does
+	level := or.WithOverrides(func(o *ollama.ClientOptions) { o.ThinkLevel = "low" })
+	assert.Nil(t, level.request("gpt-oss:20b", nil, false).Reasoning)
+
+	on := NewClient("https://openrouter.ai/api/v1", "", testRoutes, time.Second, ollama.ClientOptions{Think: ollama.ThinkSetting(true)})
+	assert.Nil(t, on.request("gpt-oss:20b", nil, false).Reasoning)
 }
 
 func TestChat_UnmappedModelIsSentAsIs(t *testing.T) {

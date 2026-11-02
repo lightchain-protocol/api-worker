@@ -40,17 +40,23 @@ A worker can send its jobs to an OpenAI-compatible API (OpenRouter, Together, Gr
 INFERENCE_BACKEND=openai
 INFERENCE_API_URL=https://openrouter.ai/api/v1
 INFERENCE_API_KEY=sk-or-v1-...
-# on-chain name = provider model id, separated by ";"
-INFERENCE_API_MODELS=gpt-oss:20b=openai/gpt-oss-20b;qwen3-vl:8b=qwen/qwen3-vl-8b-instruct
+# on-chain name = route, separated by ";". A route is provider-model[@provider[:quantization]]
+INFERENCE_API_MODELS=gpt-oss:20b=openai/gpt-oss-20b@<provider>:<quantization>;qwen3-vl:8b=qwen/qwen3-vl-8b-instruct@<provider>
 # reasoning models need room to think before they answer
 MODEL_OPTIONS=gpt-oss:20b:num_predict=4096,think=low
+# optional: your per-job price per model, in wei (default: the model's on-chain fee)
+# WORKER_PRICES=gpt-oss:20b=2000000000000000
 ```
 
-- `SUPPORTED_MODELS` still lists the on-chain names. A name missing from `INFERENCE_API_MODELS` is sent to the API unchanged.
-- **Map each name to the same open model, at the same size.** The disputer re-runs a sample of jobs on that model and compares the answers. A substitute (a bigger model, a distill, a different family) answers differently, and a worker that fails a dispute loses stake. On testnet, OpenRouter serves the same weights for `gpt-oss:20b` (`openai/gpt-oss-20b`), `gpt-oss:120b` (`openai/gpt-oss-120b`), `qwen3-vl:8b` (`qwen/qwen3-vl-8b-instruct`) and `gemma4:26b` (`google/gemma-4-26b-a4b-it`). Do not use `:free` variants: they are rate-limited and fail jobs under load.
-- Every job is sent with temperature 0 and a fixed seed, like the Ollama path. `OLLAMA_TIMEOUT`, `OLLAMA_NUM_PREDICT` (sent as `max_tokens`) and `MODEL_OPTIONS` apply to the API too. `num_ctx` and `OLLAMA_THINK` do not, because the provider sets those itself.
-- `preflight` checks that the API serves every mapped model, and runs one single-token completion to prove the key works.
-- The key stays on your host, in the `chmod 600` env file. You pay the provider for every job you serve, so check its per-token price against the model's on-chain fee before you register.
+API workers run on devnet only for now; see the [README](../README.md) for the devnet setup.
+
+- `SUPPORTED_MODELS` still lists the on-chain names. A name missing from `INFERENCE_API_MODELS` is sent to the API unchanged and unpinned.
+- **Map each name to the same open model, at the same size.** The disputer re-runs a sample of jobs and compares the answers. A substitute (a bigger model, a distill, a different family) answers differently, and a worker that fails a dispute loses stake. OpenRouter serves the same weights for `gpt-oss:20b` (`openai/gpt-oss-20b`), `gpt-oss:120b` (`openai/gpt-oss-120b`), `qwen3-vl:8b` (`qwen/qwen3-vl-8b-instruct`) and `gemma4:26b` (`google/gemma-4-26b-a4b-it`). Do not use `:free` variants: they are rate-limited and fail jobs under load.
+- **Pin each model to the disputer's reference route.** OpenRouter serves one model id from several providers at different quantizations and moves requests between them. A pinned route (`@provider`, optionally `:quantization`) goes to that provider only, with no fallback, only if it honours every parameter including the seed, and only if it does not keep prompts. The disputer re-runs an API worker's jobs on its own reference route, so a job served from other weights can lose a dispute although the worker was honest.
+- The worker declares the `api-inference` capability on chain. Consumers whose prompts must stay on the worker exclude it, and the disputer audits it against the hosted reference instead of a local model.
+- Every job is sent with temperature 0 and a fixed seed, like the Ollama path. `OLLAMA_TIMEOUT`, `OLLAMA_NUM_PREDICT` (sent as `max_tokens`) and `MODEL_OPTIONS` apply to the API too; on OpenRouter `think=false` turns reasoning off. `num_ctx` does not apply, because the provider sets it itself.
+- `preflight` checks that the API serves every mapped model, runs one single-token completion per model to prove the key and the route work, and warns about each unpinned model.
+- The key stays on your host, in the `chmod 600` env file. You pay the provider for every job you serve, so check its per-token price against the model's on-chain fee, or set your own with `WORKER_PRICES`, before you register.
 - Your provider's terms apply to how you use your key; some restrict reselling their output.
 
 ## 3. Write the config file

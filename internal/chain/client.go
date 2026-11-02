@@ -591,6 +591,25 @@ func (c *ChainClient) GetRequiredCapabilities(ctx context.Context, reqID uint64)
 	return c.sessionManager.GetRequiredCapabilities(&bind.CallOpts{Context: ctx}, new(big.Int).SetUint64(reqID))
 }
 
+// SetWorkerPrice sends a setWorkerPrice tx: this worker's per-job price for
+// a model, in wei (0 = the model's governance fee).
+func (c *ChainClient) SetWorkerPrice(ctx context.Context, modelID [32]byte, price *big.Int) error {
+	if err := c.requireSessionManager(); err != nil {
+		return err
+	}
+	return c.submitPreparedTx(ctx, "SetWorkerPrice", nil, func(opts *bind.TransactOpts) (*types.Transaction, error) {
+		return c.sessionManager.SetWorkerPrice(opts, modelID, price)
+	})
+}
+
+// GetWorkerPrice reads a worker's own price for a model as set (0 = not set).
+func (c *ChainClient) GetWorkerPrice(ctx context.Context, worker common.Address, modelID [32]byte) (*big.Int, error) {
+	if err := c.requireSessionManager(); err != nil {
+		return nil, err
+	}
+	return c.sessionManager.GetWorkerPrice(&bind.CallOpts{Context: ctx}, worker, modelID)
+}
+
 // EligibleNow returns whether `worker` currently clears the sortition threshold for the request.
 func (c *ChainClient) EligibleNow(ctx context.Context, reqID uint64, worker common.Address) (bool, error) {
 	if err := c.requireSessionManager(); err != nil {

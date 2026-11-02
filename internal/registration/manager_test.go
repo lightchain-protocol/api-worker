@@ -548,8 +548,9 @@ func TestEnsureCapabilities_NoNamesNoDeclaration_NoOp(t *testing.T) {
 	assert.Zero(t, setCalls, "no transaction when the mask is already empty")
 }
 
-// capabilityBits registers "search" at bit 0 and, when selfContained is set,
-// "self-contained" at bit 1; any other name is unregistered.
+// capabilityBits registers "search" at bit 0, "api-inference" at bit 2 and,
+// when selfContained is set, "self-contained" at bit 1; any other name is
+// unregistered.
 func capabilityBits(selfContained bool) func(context.Context, string) (*big.Int, error) {
 	return func(_ context.Context, name string) (*big.Int, error) {
 		switch {
@@ -557,6 +558,8 @@ func capabilityBits(selfContained bool) func(context.Context, string) (*big.Int,
 			return big.NewInt(1), nil
 		case name == SelfContainedCapability && selfContained:
 			return big.NewInt(2), nil
+		case name == APIInferenceCapability:
+			return big.NewInt(4), nil
 		}
 		return big.NewInt(0), nil
 	}
@@ -566,10 +569,13 @@ func TestDesiredCapabilities_DeclaresSelfContained(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		search bool
+		api    bool
 		want   int64
 	}{
-		{"search off", false, 2},
-		{"search on", true, 3},
+		{"search off", false, false, 2},
+		{"search on", true, false, 3},
+		{"api inference", false, true, 6},
+		{"search and api inference", true, true, 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var setMask *big.Int
@@ -584,7 +590,7 @@ func TestDesiredCapabilities_DeclaresSelfContained(t *testing.T) {
 				},
 			}
 
-			NewManager(mock, testAddr, nil, newLogger()).EnsureCapabilities(context.Background(), DesiredCapabilities(tc.search))
+			NewManager(mock, testAddr, nil, newLogger()).EnsureCapabilities(context.Background(), DesiredCapabilities(tc.search, tc.api))
 
 			require.NotNil(t, setMask)
 			assert.Zero(t, setMask.Cmp(big.NewInt(tc.want)), "declared mask %s", setMask)
@@ -609,7 +615,7 @@ func TestDesiredCapabilities_SelfContainedNotRegistered(t *testing.T) {
 		},
 	}
 
-	NewManager(mock, testAddr, nil, logger).EnsureCapabilities(context.Background(), DesiredCapabilities(false))
+	NewManager(mock, testAddr, nil, logger).EnsureCapabilities(context.Background(), DesiredCapabilities(false, false))
 
 	assert.Contains(t, logs.String(), "capability not registered on-chain")
 	assert.Contains(t, logs.String(), SelfContainedCapability)

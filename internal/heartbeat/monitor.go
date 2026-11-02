@@ -44,6 +44,11 @@ type HeartbeatPayload struct {
 type MonitorConfig struct {
 	Interval  time.Duration
 	OllamaURL string
+	// Probe, when set, replaces the Ollama check: the inference backend is
+	// ready when it returns nil. An INFERENCE_BACKEND=openai worker runs no
+	// Ollama and probes its API instead, still reported as ollamaStatus so
+	// readers of the heartbeat need no change.
+	Probe func(ctx context.Context) error
 }
 
 // Monitor publishes periodic heartbeat payloads to Redis.
@@ -217,9 +222,21 @@ func KeyTTL(interval time.Duration) time.Duration {
 	return 3 * interval
 }
 
+// probeTimeout bounds a MonitorConfig.Probe call. A hosted API answers
+// slower than a local Ollama, so it gets more than the 2s Ollama check.
+const probeTimeout = 5 * time.Second
+
 // checkOllama performs a GET /api/tags to the Ollama endpoint with a 2s timeout.
 // Returns "ready" on HTTP 200, "unreachable" on any error or non-200 response.
 func (m *Monitor) checkOllama(ctx context.Context) string {
+	if m.cfg.Probe != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
+		if err := m.cfg.Probe(probeCtx); err != nil {
+			return OllamaStatusUnreachable
+		}
+		return OllamaStatusReady
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.cfg.OllamaURL+"/api/tags", nil)
 	if err != nil {
 		return OllamaStatusUnreachable

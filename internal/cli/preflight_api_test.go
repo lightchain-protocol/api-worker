@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightchain/pkg/inferenceapi"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/lightchain/worker/internal/ollama"
@@ -22,7 +23,7 @@ func runInferenceAPICheck(t *testing.T, handler http.HandlerFunc, models []strin
 	var out bytes.Buffer
 	h := &PreflightHandler{
 		ModelNames:   models,
-		InferenceAPI: openai.NewClient(srv.URL, "sk-test", map[string]string{"gpt-oss:20b": "openai/gpt-oss-20b"}, time.Second, ollama.ClientOptions{}),
+		InferenceAPI: openai.NewClient(srv.URL, "sk-test", map[string]inferenceapi.Route{"gpt-oss:20b": {Model: "openai/gpt-oss-20b"}}, time.Second, ollama.ClientOptions{}),
 	}
 	h.checkInferenceAPI(context.Background(), &report{out: &out})
 	return out.String()
@@ -63,7 +64,7 @@ func TestPreflightInferenceAPI(t *testing.T) {
 				_, _ = fmt.Fprint(w, `{"error":{"message":"User not found."}}`)
 			}),
 			[]string{"gpt-oss:20b"},
-			"[FAIL] api        test completion for gpt-oss:20b failed",
+			"[FAIL] api        test completion for gpt-oss:20b (openai/gpt-oss-20b) failed",
 		},
 		"model not served": {
 			modelsAnd(func(http.ResponseWriter) { t.Error("no completion expected") }),
@@ -76,4 +77,27 @@ func TestPreflightInferenceAPI(t *testing.T) {
 			assert.Contains(t, runInferenceAPICheck(t, tc.handler, tc.models), tc.want)
 		})
 	}
+}
+
+func TestPreflightRoutePins(t *testing.T) {
+	t.Parallel()
+	routes := map[string]inferenceapi.Route{
+		"gpt-oss:20b":  {Model: "openai/gpt-oss-20b", Provider: "deepinfra", Quantization: "fp4"},
+		"gpt-oss:120b": {Model: "openai/gpt-oss-120b"},
+	}
+	run := func(url string, models []string) string {
+		var out bytes.Buffer
+		h := &PreflightHandler{
+			ModelNames:   models,
+			InferenceAPI: openai.NewClient(url, "", routes, time.Second, ollama.ClientOptions{}),
+		}
+		h.checkRoutePins(&report{out: &out})
+		return out.String()
+	}
+
+	assert.Contains(t, run("https://openrouter.ai/api/v1", []string{"gpt-oss:20b"}), "[PASS] pins")
+	assert.Contains(t, run("https://openrouter.ai/api/v1", []string{"gpt-oss:20b", "gpt-oss:120b"}),
+		"[WARN] pins       gpt-oss:120b not pinned to a provider")
+	// a self-hosted server has no providers to pin
+	assert.Empty(t, run("http://127.0.0.1:8000/v1", []string{"gpt-oss:120b"}))
 }

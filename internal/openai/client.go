@@ -19,9 +19,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/lightchain/pkg/inferenceapi"
 
 	"github.com/lightchain/worker/internal/ollama"
 )
@@ -44,23 +47,40 @@ const (
 type Client struct {
 	baseURL    string
 	apiKey     string
-	models     map[string]string
+	models     map[string]inferenceapi.Route
+	openRouter bool
 	httpClient *http.Client
 	opts       ollama.ClientOptions
 }
 
 // NewClient creates a client for baseURL (for example
-// https://openrouter.ai/api/v1). models maps a SUPPORTED_MODELS name to the
-// provider's model id; a name with no entry is sent as-is. apiKey may be
+// https://openrouter.ai/api/v1). models maps a SUPPORTED_MODELS name to its
+// route; a name with no entry is sent as-is and unpinned. apiKey may be
 // empty for a local server that needs none.
-func NewClient(baseURL, apiKey string, models map[string]string, timeout time.Duration, opts ollama.ClientOptions) *Client {
+func NewClient(baseURL, apiKey string, models map[string]inferenceapi.Route, timeout time.Duration, opts ollama.ClientOptions) *Client {
+	baseURL = strings.TrimRight(baseURL, "/")
 	return &Client{
-		baseURL:    strings.TrimRight(baseURL, "/"),
+		baseURL:    baseURL,
 		apiKey:     apiKey,
 		models:     models,
+		openRouter: isOpenRouter(baseURL),
 		httpClient: &http.Client{Timeout: timeout},
 		opts:       opts,
 	}
+}
+
+// OpenRouter reports whether the client talks to OpenRouter, where a route's
+// provider pin applies.
+func (c *Client) OpenRouter() bool {
+	return c.openRouter
+}
+
+// isOpenRouter reports whether baseURL is OpenRouter, the one endpoint that
+// takes its "reasoning" object; an OpenAI-compatible server that does not
+// know a field may reject the request for it.
+func isOpenRouter(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	return err == nil && (u.Hostname() == "openrouter.ai" || strings.HasSuffix(u.Hostname(), ".openrouter.ai"))
 }
 
 // WithOverrides returns a shallow copy whose per-request knobs are replaced,
@@ -78,12 +98,17 @@ func (c *Client) Options() ollama.ClientOptions {
 	return c.opts
 }
 
+// Route returns the route a job for name is sent on.
+func (c *Client) Route(name string) inferenceapi.Route {
+	if r, ok := c.models[name]; ok {
+		return r
+	}
+	return inferenceapi.Route{Model: name}
+}
+
 // ProviderModel returns the provider model id a job for name is sent to.
 func (c *Client) ProviderModel(name string) string {
-	if id, ok := c.models[name]; ok {
-		return id
-	}
-	return name
+	return c.Route(name).Model
 }
 
 type contentPart struct {
@@ -116,16 +141,24 @@ type responseFormat struct {
 	JSONSchema *jsonSchema `json:"json_schema,omitempty"`
 }
 
+// reasoning is OpenRouter's reasoning object, sent only to turn reasoning
+// off: the worker never transmits it, so it is paid for and discarded.
+type reasoning struct {
+	Enabled bool `json:"enabled"`
+}
+
 type chatRequest struct {
-	Model           string          `json:"model"`
-	Messages        []message       `json:"messages"`
-	Stream          bool            `json:"stream"`
-	StreamOptions   *streamOptions  `json:"stream_options,omitempty"`
-	Temperature     float64         `json:"temperature"`
-	Seed            int             `json:"seed"`
-	MaxTokens       int             `json:"max_tokens,omitempty"`
-	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
-	ResponseFormat  *responseFormat `json:"response_format,omitempty"`
+	Model           string                            `json:"model"`
+	Messages        []message                         `json:"messages"`
+	Stream          bool                              `json:"stream"`
+	StreamOptions   *streamOptions                    `json:"stream_options,omitempty"`
+	Temperature     float64                           `json:"temperature"`
+	Seed            int                               `json:"seed"`
+	MaxTokens       int                               `json:"max_tokens,omitempty"`
+	ReasoningEffort string                            `json:"reasoning_effort,omitempty"`
+	Reasoning       *reasoning                        `json:"reasoning,omitempty"`
+	ResponseFormat  *responseFormat                   `json:"response_format,omitempty"`
+	Provider        *inferenceapi.ProviderPreferences `json:"provider,omitempty"`
 }
 
 // delta is both a streamed choice delta and a batch choice message. The
@@ -301,8 +334,9 @@ func (c *Client) ChatStream(ctx context.Context, model string, messages []ollama
 }
 
 func (c *Client) request(model string, messages []ollama.ChatMessage, stream bool) chatRequest {
+	route := c.Route(model)
 	req := chatRequest{
-		Model:    c.ProviderModel(model),
+		Model:    route.Model,
 		Messages: make([]message, 0, len(messages)),
 		Stream:   stream,
 		Seed:     deterministicSeed,
@@ -311,6 +345,13 @@ func (c *Client) request(model string, messages []ollama.ChatMessage, stream boo
 		MaxTokens:       max(c.opts.NumPredict, 0),
 		ReasoningEffort: c.opts.ThinkLevel,
 		ResponseFormat:  responseFormatFor(c.opts.Format),
+		// A pinned route is served by the one provider and quantization the
+		// disputer re-runs it on, never a fallback with other weights.
+		Provider: route.Preferences(),
+	}
+	// Ollama's think=false. ThinkLevel takes precedence, as it does there.
+	if c.openRouter && c.opts.ThinkLevel == "" && c.opts.Think != nil && !*c.opts.Think {
+		req.Reasoning = &reasoning{Enabled: false}
 	}
 	if c.opts.Temperature != nil {
 		req.Temperature = *c.opts.Temperature

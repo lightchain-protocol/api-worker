@@ -84,9 +84,18 @@ type JobWatcher struct {
 	// off a single ticker goroutine, so no mutex is needed. Cleared on success
 	// or on give-up.
 	notActiveRetries map[uint64]int
-	interval         time.Duration
-	log              *slog.Logger
-	syncServe        bool
+	// served maps each job handed to the sink in this process to its event's
+	// block. A stop-and-retry rewinds the cursor to the block before the
+	// stopping event, so the next pass rescans that whole block, and the
+	// jobs before it in the block were already started: without this set
+	// they are served twice, concurrently, paying for the inference twice.
+	// Only RunOnce touches it (see notActiveRetries). Entries at or below the
+	// cursor are dropped, since those blocks are never scanned again; a
+	// restart starts empty and relies on the pipeline's on-chain checks.
+	served    map[uint64]uint64
+	interval  time.Duration
+	log       *slog.Logger
+	syncServe bool
 }
 
 // NewJobWatcher constructs a JobWatcher from the given options.
@@ -116,6 +125,7 @@ func NewJobWatcher(o JobWatcherOpts) *JobWatcher {
 		confs:             o.Confirmations,
 		sessionRetryLimit: retryLimit,
 		notActiveRetries:  make(map[uint64]int),
+		served:            make(map[uint64]uint64),
 		interval:          interval,
 		log:               o.Logger,
 		syncServe:         o.syncServe,
@@ -166,7 +176,9 @@ func (w *JobWatcher) Start(ctx context.Context) {
 //
 // Replay-on-restart is safe: the pipeline checks HasJobAcknowledged and
 // HasJobCompleted on-chain before re-doing work, so re-serving an already-done
-// job is idempotent. No separate served-set is maintained.
+// job is idempotent. Within a process the served set keeps a rescan of a
+// block from re-serving a job that is still running, which the on-chain
+// checks cannot see until it acknowledges.
 //
 // A serve error (e.g. transient pipeline failure) is logged at warn and is
 // not fatal to the pass — the cursor still advances. The pipeline's own
@@ -193,6 +205,12 @@ func (w *JobWatcher) RunOnce(ctx context.Context) error {
 		return nil
 	}
 
+	// started counts the jobs this pass hands to the sink. The pipeline only
+	// increments the shared counter once a job's goroutine runs, so without
+	// it a pass could start more jobs than MaxConcurrent before any of them
+	// is counted.
+	started := 0
+
 	for lo := cursor + 1; lo <= safeHead; lo += w.chunk {
 		hi := lo + w.chunk - 1
 		if hi > safeHead {
@@ -209,6 +227,10 @@ func (w *JobWatcher) RunOnce(ctx context.Context) error {
 				// Not our job; cursor still advances to hi at end of chunk.
 				continue
 			}
+			if _, done := w.served[ev.JobID]; done {
+				// Started by an earlier pass that stopped later in this block.
+				continue
+			}
 
 			// Capacity check: if already at max concurrent jobs, stop this pass
 			// WITHOUT advancing the cursor past this event. Persist cursor to one
@@ -216,7 +238,7 @@ func (w *JobWatcher) RunOnce(ctx context.Context) error {
 			// ev.BlockNumber. Replay is safe because HandleJobPayload is
 			// idempotent — the pipeline checks HasJobAcknowledged/HasJobCompleted
 			// on-chain before re-running any stage.
-			if int(w.counter.Load()) >= w.maxJobs {
+			if int(w.counter.Load())+started >= w.maxJobs {
 				if stopErr := w.stopAndRetry(ev, lo); stopErr != nil {
 					return stopErr
 				}
@@ -304,6 +326,8 @@ func (w *JobWatcher) RunOnce(ctx context.Context) error {
 			// jobs itself once it has decoded the prompt, and only for a job
 			// that is not self-contained.
 
+			w.served[ev.JobID] = ev.BlockNumber
+			started++
 			if w.syncServe {
 				// Test hook: synchronous serve makes tests deterministic without
 				// goroutine synchronisation primitives or polling.
@@ -322,9 +346,20 @@ func (w *JobWatcher) RunOnce(ctx context.Context) error {
 		if setErr := w.cursor.Set(cursorJobSubmitted, hi); setErr != nil {
 			return setErr
 		}
+		w.forgetServedThrough(hi)
 	}
 
 	return nil
+}
+
+// forgetServedThrough drops served entries at or below block, which the
+// cursor has passed and no pass scans again.
+func (w *JobWatcher) forgetServedThrough(block uint64) {
+	for jobID, b := range w.served {
+		if b <= block {
+			delete(w.served, jobID)
+		}
+	}
 }
 
 // modelIDString converts the on-chain bytes32 model ID to the string format

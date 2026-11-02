@@ -411,8 +411,11 @@ func (h *PreflightHandler) checkOllama(ctx context.Context, r *report) {
 }
 
 // checkInferenceAPI confirms the API serves every model and that the key
-// works. /models is public on OpenRouter, so the key is proven with one
-// single-token completion; that costs a fraction of a cent.
+// works. /models is public on OpenRouter, so the key is proven with a
+// single-token completion per model; that costs a fraction of a cent. It runs
+// for every model because a pinned route only reaches its one provider, which
+// fails the request when it cannot serve it with every parameter (the seed
+// among them) instead of falling back to another.
 func (h *PreflightHandler) checkInferenceAPI(ctx context.Context, r *report) {
 	if err := h.InferenceAPI.VerifyModels(ctx, h.ModelNames); err != nil {
 		r.failf("api", "%v", err)
@@ -422,14 +425,37 @@ func (h *PreflightHandler) checkInferenceAPI(ctx context.Context, r *report) {
 		r.skip("api", "SUPPORTED_MODELS is empty")
 		return
 	}
-	name := h.ModelNames[0]
 	probe := h.InferenceAPI.WithOverrides(func(o *ollama.ClientOptions) { o.NumPredict = 1 })
-	// A reasoning model can spend its one token thinking; the key still worked.
-	if _, err := probe.Chat(ctx, name, []ollama.ChatMessage{{Role: "user", Content: "Say OK."}}); err != nil && !errors.Is(err, ollama.ErrEmptyGeneration) {
-		r.failf("api", "test completion for %s failed: %v", name, err)
-		return
+	for _, name := range h.ModelNames {
+		// A reasoning model can spend its one token thinking; the key still worked.
+		if _, err := probe.Chat(ctx, name, []ollama.ChatMessage{{Role: "user", Content: "Say OK."}}); err != nil && !errors.Is(err, ollama.ErrEmptyGeneration) {
+			r.failf("api", "test completion for %s (%s) failed: %v", name, h.InferenceAPI.Route(name), err)
+			return
+		}
 	}
 	r.pass("api", "%d model(s) served, key accepted", len(h.ModelNames))
+	h.checkRoutePins(r)
+}
+
+// checkRoutePins warns about models OpenRouter may route to any provider.
+// Providers serve a model at different quantizations on different engines,
+// so an unpinned job can come back from other weights than the disputer
+// re-runs it on, and an honest answer can then lose a dispute.
+func (h *PreflightHandler) checkRoutePins(r *report) {
+	if !h.InferenceAPI.OpenRouter() {
+		return
+	}
+	var unpinned []string
+	for _, name := range h.ModelNames {
+		if !h.InferenceAPI.Route(name).Pinned() {
+			unpinned = append(unpinned, name)
+		}
+	}
+	if len(unpinned) > 0 {
+		r.warn("pins", "%s not pinned to a provider: set INFERENCE_API_MODELS name=model@provider:quantization to the disputer's reference route", strings.Join(unpinned, ", "))
+		return
+	}
+	r.pass("pins", "every model pinned to a provider")
 }
 
 func (h *PreflightHandler) checkBeacon(ctx context.Context, r *report) {

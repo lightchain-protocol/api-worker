@@ -294,12 +294,17 @@ func New(cfg *config.Config) (*Service, error) {
 		Think:      ollama.ThinkSetting(cfg.OllamaThink),
 	}
 	var inferenceClient pipeline.InferenceClient
+	var apiClient *openai.Client
 	if cfg.InferenceBackend == config.BackendOpenAI {
-		apiClient := openai.NewClient(cfg.InferenceAPI.URL, cfg.InferenceAPI.Key, cfg.InferenceAPI.Models, cfg.OllamaTimeout, inferenceOpts)
+		apiClient = openai.NewClient(cfg.InferenceAPI.URL, cfg.InferenceAPI.Key, cfg.InferenceAPI.Models, cfg.OllamaTimeout, inferenceOpts)
 		if err := apiClient.VerifyModels(context.Background(), cfg.SupportedModels); err != nil {
 			logger.Warn("inference API model verification failed (non-fatal)", "url", cfg.InferenceAPI.URL, "error", err)
 		}
 		logger.Info("serving jobs from an inference API", "url", cfg.InferenceAPI.URL, "models", cfg.InferenceAPI.Models)
+		if unpinned := cfg.InferenceAPI.Unpinned(cfg.SupportedModels); apiClient.OpenRouter() && len(unpinned) > 0 {
+			logger.Warn("models not pinned to a provider: OpenRouter may serve them from other weights than the disputer re-runs them on",
+				"models", unpinned, "hint", "INFERENCE_API_MODELS name=model@provider:quantization")
+		}
 		inferenceClient = apiClient
 	} else {
 		// keep_alive and the options object ride in every request body, so
@@ -495,6 +500,9 @@ func New(cfg *config.Config) (*Service, error) {
 	capabilities := []string{}
 	if cfg.SearchEnabled && cfg.TavilyAPIKey != "" {
 		capabilities = append(capabilities, registration.SearchCapability)
+	}
+	if cfg.InferenceBackend == config.BackendOpenAI {
+		capabilities = append(capabilities, registration.APIInferenceCapability)
 	}
 
 	// External profile: replace the direct-Redis publisher with the gateway
@@ -725,6 +733,12 @@ func New(cfg *config.Config) (*Service, error) {
 		Interval:  cfg.HeartbeatInterval,
 		OllamaURL: cfg.OllamaURL,
 	}
+	if apiClient != nil {
+		monitorCfg.Probe = cachedProbe(apiProbeInterval, func(ctx context.Context) error {
+			_, err := apiClient.ListModels(ctx)
+			return err
+		})
+	}
 
 	// Heartbeat: internal profiles advertise via Redis; the external profile
 	// heartbeats through the gateway HTTP API in runSortitionMode instead.
@@ -793,15 +807,24 @@ func New(cfg *config.Config) (*Service, error) {
 			return nil, fmt.Errorf("open sortition cursor store: %w", csErr)
 		}
 		// Best-effort capability self-declaration ("self-contained" always,
-		// "search" on the same predicate that advertises it in the heartbeat),
+		// "search" and "api-inference" on the same predicates that advertise
+		// them in the heartbeat),
 		// then one read of the final mask for the watcher's politeness skip.
 		// Every failure degrades to an empty mask — unconstrained requests
 		// stay claimable and the on-chain claimSession check remains the
 		// guarantee for constrained ones.
-		desiredCaps := registration.DesiredCapabilities(cfg.SearchEnabled && cfg.TavilyAPIKey != "")
+		desiredCaps := registration.DesiredCapabilities(
+			cfg.SearchEnabled && cfg.TavilyAPIKey != "",
+			cfg.InferenceBackend == config.BackendOpenAI,
+		)
 		capCtx, capCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		registration.NewManager(chainClient, workerAddr, nil, logger).EnsureCapabilities(capCtx, desiredCaps)
 		capCancel()
+		if len(cfg.WorkerPrices) > 0 {
+			priceCtx, priceCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			registration.EnsurePrices(priceCtx, chainClient, workerAddr, cfg.WorkerPrices, logger)
+			priceCancel()
+		}
 		// Fresh budget for the read-back: when EnsureCapabilities actually
 		// broadcast (first boot with a new predicate), WaitMined may have eaten
 		// most of capCtx — reusing it would fail the read and pin ownCaps to 0

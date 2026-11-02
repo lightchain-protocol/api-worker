@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -433,4 +434,83 @@ func TestJobWatcher_PlainRPCError_NeverGivesUp(t *testing.T) {
 		require.NoError(t, gErr)
 		require.Equal(t, uint64(19), got, "pass %d: cursor must stay parked (no skip) past retryLimit", i)
 	}
+}
+
+// TestJobWatcher_CapacityStopDoesNotReserveEarlierJobsInBlock covers the
+// rescan after a capacity stop: the cursor rewinds to the block before the
+// stopping event, so the next pass sees the jobs before it in the same block
+// again. Those were already started and must not be served a second time.
+func TestJobWatcher_CapacityStopDoesNotReserveEarlierJobsInBlock(t *testing.T) {
+	var counter atomic.Int32
+	mc := &mockServeClient{
+		head: chain.HeadInfo{Number: 100},
+		jobSubmitted: []chain.JobSubmittedEvent{
+			{JobID: 1, SessionID: 10, Worker: testMyWorker, BlockNumber: 20},
+			{JobID: 2, SessionID: 10, Worker: testMyWorker, BlockNumber: 20},
+		},
+		encWorkerKeys: map[uint64][]byte{10: []byte("encKey")},
+		blobInfos: map[uint64]mockBlobInfo{
+			1: {promptHash: common.HexToHash("0x01"), submitBlock: 20},
+			2: {promptHash: common.HexToHash("0x02"), submitBlock: 20},
+		},
+		sessionInfos: map[uint64]chain.SessionInfo{
+			10: {User: common.HexToAddress("0x5"), Worker: testMyWorker, Status: 1},
+		},
+	}
+	sink := &mockJobSink{}
+	cs, err := NewCursorStore(t.TempDir())
+	require.NoError(t, err)
+	jw := NewJobWatcher(JobWatcherOpts{
+		Client: mc, KeyChecker: &mockKeyChecker{canDecrypt: true}, Sink: sink, Cursor: cs,
+		Worker: testMyWorker, JobCounter: &counter, MaxConcurrent: 1, Logger: testLogger(t), syncServe: true,
+	})
+
+	// Pass 1: job 1 starts and fills the only slot (the pipeline has not
+	// counted it yet), so job 2 stops the pass at block 19.
+	require.NoError(t, jw.RunOnce(context.Background()))
+	require.Len(t, sink.received(), 1)
+	got, err := cs.Get(cursorJobSubmitted)
+	require.NoError(t, err)
+	require.Equal(t, uint64(19), got)
+
+	// Pass 2: the slot is free again. Block 20 is rescanned; only job 2 is new.
+	require.NoError(t, jw.RunOnce(context.Background()))
+	received := sink.received()
+	require.Len(t, received, 2)
+	require.Equal(t, uint64(1), received[0].JobID)
+	require.Equal(t, uint64(2), received[1].JobID)
+
+	got, err = cs.Get(cursorJobSubmitted)
+	require.NoError(t, err)
+	require.Equal(t, uint64(100), got)
+	require.Empty(t, jw.served, "entries behind the cursor are dropped")
+}
+
+// TestJobWatcher_PassCountsJobsItStarted: the shared counter only moves once
+// a job's goroutine runs, so one pass must not start more than MaxConcurrent.
+func TestJobWatcher_PassCountsJobsItStarted(t *testing.T) {
+	var counter atomic.Int32
+	evts := make([]chain.JobSubmittedEvent, 0, 6)
+	blobs := make(map[uint64]mockBlobInfo, 6)
+	for i := uint64(1); i <= 6; i++ {
+		evts = append(evts, chain.JobSubmittedEvent{JobID: i, SessionID: 10, Worker: testMyWorker, BlockNumber: 20 + i})
+		blobs[i] = mockBlobInfo{promptHash: common.BigToHash(new(big.Int).SetUint64(i)), submitBlock: 20 + i}
+	}
+	mc := &mockServeClient{
+		head:          chain.HeadInfo{Number: 100},
+		jobSubmitted:  evts,
+		encWorkerKeys: map[uint64][]byte{10: []byte("encKey")},
+		blobInfos:     blobs,
+		sessionInfos: map[uint64]chain.SessionInfo{
+			10: {User: common.HexToAddress("0x5"), Worker: testMyWorker, Status: 1},
+		},
+	}
+	sink := &mockJobSink{}
+	jw, cs := newJW(t, mc, &mockKeyChecker{canDecrypt: true}, sink, &counter) // MaxConcurrent 4
+
+	require.NoError(t, jw.RunOnce(context.Background()))
+	require.Len(t, sink.received(), 4)
+	got, err := cs.Get(cursorJobSubmitted)
+	require.NoError(t, err)
+	require.Equal(t, uint64(24), got, "stopped before job 5's block")
 }

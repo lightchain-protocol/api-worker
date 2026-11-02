@@ -53,6 +53,12 @@ type Config struct {
 	InferenceBackend string
 	InferenceAPI     InferenceAPI
 
+	// WorkerPrices is WORKER_PRICES: this worker's per-job price per model,
+	// in wei, declared on chain with SessionManager.setWorkerPrice. A model
+	// with no entry is priced at its governance fee. A request is only
+	// claimable when its fee cap covers the price.
+	WorkerPrices map[string]*big.Int
+
 	// Ollama
 	OllamaURL     string
 	OllamaTimeout time.Duration
@@ -495,6 +501,7 @@ func Load() (*Config, error) {
 	cfg.ModelOptions = parseModelOptions(os.Getenv("MODEL_OPTIONS"), cfg.SupportedModels, &errs)
 
 	cfg.InferenceBackend, cfg.InferenceAPI = loadInferenceBackend(cfg.SupportedModels, &errs)
+	cfg.WorkerPrices = parseWorkerPrices(os.Getenv("WORKER_PRICES"), cfg.SupportedModels, &errs)
 
 	// On-chain deadline guard. Defaults match pipeline's fallback reserves.
 	cfg.DeadlineGuardEnabled = parseBool("DEADLINE_GUARD_ENABLED", true, &errs)
