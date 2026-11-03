@@ -320,6 +320,62 @@ func TestAddModels_PartialFailure(t *testing.T) {
 	assert.Contains(t, buf.String(), "Added 1 of 2 models")
 }
 
+// supportingRegClient is a mockRegClient that also reads which models the
+// worker already added.
+type supportingRegClient struct {
+	*mockRegClient
+	supported map[[32]byte]bool
+	readErr   error
+}
+
+func (m *supportingRegClient) WorkerSupportsModel(_ context.Context, _ common.Address, modelID [32]byte) (bool, error) {
+	if m.readErr != nil {
+		return false, m.readErr
+	}
+	return m.supported[modelID], nil
+}
+
+func TestAddModels_SkipsModelsAlreadyAdded(t *testing.T) {
+	t.Parallel()
+	var adds [][32]byte
+	mock := &supportingRegClient{
+		mockRegClient: &mockRegClient{addSupportedModelFn: func(_ context.Context, id [32]byte) error {
+			adds = append(adds, id)
+			return nil
+		}},
+		supported: map[[32]byte]bool{model1: true},
+	}
+	var buf bytes.Buffer
+	h := &Handler{
+		Client: mock, WorkerAddr: testAddr,
+		ModelIDs: [][32]byte{model1, model2}, ModelNames: []string{"llama3-8b", "mistral-7b"},
+		Out: &buf, Logger: testLogger(),
+	}
+
+	require.NoError(t, h.AddModels(context.Background()), "an already-added model is not a failure")
+	assert.Equal(t, [][32]byte{model2}, adds, "only the missing model is sent")
+	assert.Contains(t, buf.String(), "Added 1 of 2 models for worker "+testAddr.Hex()+" (1 already added)")
+}
+
+func TestAddModels_FailedSupportReadStillAdds(t *testing.T) {
+	t.Parallel()
+	adds := 0
+	mock := &supportingRegClient{
+		mockRegClient: &mockRegClient{addSupportedModelFn: func(_ context.Context, _ [32]byte) error {
+			adds++
+			return nil
+		}},
+		readErr: errors.New("rpc down"),
+	}
+	h := &Handler{
+		Client: mock, WorkerAddr: testAddr,
+		ModelIDs: [][32]byte{model1}, ModelNames: []string{"llama3-8b"},
+		Out: &bytes.Buffer{}, Logger: testLogger(),
+	}
+	require.NoError(t, h.AddModels(context.Background()))
+	assert.Equal(t, 1, adds)
+}
+
 // --- Deregister tests ---
 
 func TestDeregister_Success(t *testing.T) {
