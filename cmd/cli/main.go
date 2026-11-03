@@ -64,6 +64,16 @@ func main() {
 	}
 
 	cmd := os.Args[1]
+	help, err := checkArgs(cmd, os.Args[2:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n\n", err)
+		printUsage()
+		os.Exit(2)
+	}
+	if help {
+		printUsage()
+		return
+	}
 	switch cmd {
 	case "init":
 		runInit()
@@ -101,6 +111,50 @@ func main() {
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", cmd)
 		printUsage()
 		os.Exit(1)
+	}
+}
+
+// argless lists the commands that take no flags or arguments: all their
+// configuration is read from the environment.
+var argless = map[string]bool{
+	"run": true, "keygen": true, "register": true, "add-models": true, "deregister": true,
+	"drain": true, "status": true, "balance": true, "withdraw": true,
+}
+
+// checkArgs refuses arguments a command does not take. Those commands used
+// to ignore them, so `register --help` registered and staked instead of
+// printing help. help reports a lone help flag, which prints the usage and
+// does nothing else.
+func checkArgs(cmd string, args []string) (help bool, err error) {
+	if !argless[cmd] || len(args) == 0 {
+		return false, nil
+	}
+	if len(args) == 1 && isHelpArg(args[0]) {
+		return true, nil
+	}
+	return false, fmt.Errorf("%s takes no arguments, got %q: its configuration is read from the environment",
+		cmd, strings.Join(args, " "))
+}
+
+func isHelpArg(arg string) bool {
+	switch arg {
+	case "-h", "-help", "--help", "help":
+		return true
+	}
+	return false
+}
+
+// parseFlags parses a subcommand's flags and refuses anything left over:
+// flag parsing stops at the first non-flag, so `init now --yes` would
+// otherwise drop --yes without a word.
+func parseFlags(fs *flag.FlagSet, args []string) {
+	if err := fs.Parse(args); err != nil {
+		quitProcess(1)
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "%s: unexpected argument %q\n", fs.Name(), fs.Arg(0))
+		fs.Usage()
+		quitProcess(2)
 	}
 }
 
@@ -190,9 +244,7 @@ func runImportKey() {
 	privKeyHex := fs.String("private-key", "", "Hex-encoded private key (without 0x prefix)")
 	password := fs.String("password", "", "Password to encrypt the keystore")
 	outputDir := fs.String("output", "./eth-keystore", "Directory to write the keystore file")
-	if err := fs.Parse(os.Args[2:]); err != nil {
-		os.Exit(1)
-	}
+	parseFlags(fs, os.Args[2:])
 
 	if *privKeyHex == "" || *password == "" {
 		fmt.Fprintln(os.Stderr, "import-key requires --private-key and --password flags")
@@ -226,7 +278,14 @@ func runImportKey() {
 }
 
 func runKeygen() {
-	cfg, logger := loadAndValidateCfg()
+	cfg, errs := config.LoadKeygen()
+	if len(errs) > 0 {
+		for _, e := range errs {
+			slog.Error("config invalid", "field", e)
+		}
+		os.Exit(1)
+	}
+	logger := newLogger(cfg.LogLevel, cfg.LogFormat)
 
 	h := &cli.Handler{
 		ECDHKeyPath: cfg.EncryptionKeystorePath,
@@ -350,9 +409,7 @@ func runStatus() {
 func runPreflight() {
 	fs := flag.NewFlagSet("preflight", flag.ExitOnError)
 	workerFlag := fs.String("worker", "", "Inspect this address without loading a keystore (read-only)")
-	if err := fs.Parse(os.Args[2:]); err != nil {
-		quitProcess(1)
-	}
+	parseFlags(fs, os.Args[2:])
 	readOnly := *workerFlag != ""
 
 	cfg, err := config.LoadRegistration()
@@ -476,9 +533,7 @@ func runInit() {
 	generate := fs.Bool("generate", false, "Create a new worker key if none exists, without asking")
 	importKeyFile := fs.String("import-key-file", "", "Import the hex private key held in this file, without asking")
 	yes := fs.Bool("yes", false, "Stake and register without asking")
-	if err := fs.Parse(os.Args[2:]); err != nil {
-		quitProcess(1)
-	}
+	parseFlags(fs, os.Args[2:])
 
 	cfg, logger := loadAndValidateCfg()
 	var modelIDs [][32]byte
@@ -539,9 +594,7 @@ func runDrain() {
 func runUndrain() {
 	fs := flag.NewFlagSet("undrain", flag.ExitOnError)
 	yes := fs.Bool("yes", false, "Skip confirmation prompt")
-	if err := fs.Parse(os.Args[2:]); err != nil {
-		os.Exit(1)
-	}
+	parseFlags(fs, os.Args[2:])
 
 	cfg, logger := loadAndValidateCfg()
 	signingKey, workerAddr := loadSigningKey(cfg, logger)
@@ -700,9 +753,7 @@ func runWithdraw() {
 func runRelease() {
 	fs := flag.NewFlagSet("release", flag.ExitOnError)
 	reconcileOnly := fs.Bool("reconcile-only", false, "Run reconciler only; do not execute a release cycle")
-	if err := fs.Parse(os.Args[2:]); err != nil {
-		quitProcess(1)
-	}
+	parseFlags(fs, os.Args[2:])
 
 	cfg, logger := loadAndValidateForSettlement()
 	signingKey, workerAddr := loadSigningKey(cfg, logger)

@@ -226,6 +226,28 @@ func LoadRegistration() (*RegistrationConfig, error) {
 	return cfg, nil
 }
 
+// LoadKeygen reads only what the keygen subcommand uses: the ECDH key path,
+// the keystore password and logging. Creating a key touches no chain, so it
+// does not require the chain config LoadRegistration does. It returns the
+// config together with any validation errors.
+func LoadKeygen() (*RegistrationConfig, []string) {
+	cfg := &RegistrationConfig{
+		WorkerKeystorePassword: os.Getenv("WORKER_KEYSTORE_PASSWORD"),
+		EncryptionKeystorePath: envOrDefault("ENCRYPTION_KEYSTORE_PATH", "data/worker-encryption.key"),
+		LogLevel:               envOrDefault("LOG_LEVEL", "info"),
+		LogFormat:              envOrDefault("LOG_FORMAT", "json"),
+	}
+
+	var errs []string
+	if cfg.WorkerKeystorePassword == "" {
+		errs = append(errs, "WORKER_KEYSTORE_PASSWORD is required")
+	}
+	if cfg.LogFormat != "json" && cfg.LogFormat != "text" {
+		errs = append(errs, fmt.Sprintf("LOG_FORMAT: must be \"json\" or \"text\", got %q", cfg.LogFormat))
+	}
+	return cfg, errs
+}
+
 // Validate checks all constraints on a loaded RegistrationConfig.
 func (c *RegistrationConfig) Validate() []string {
 	var errs []string

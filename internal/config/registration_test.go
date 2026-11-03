@@ -179,3 +179,22 @@ func TestLoadRegistration_Validate_MissingKeystore(t *testing.T) {
 	assert.Contains(t, combined, "WORKER_KEYSTORE_PATH")
 	assert.Contains(t, combined, "WORKER_KEYSTORE_PASSWORD")
 }
+
+func TestLoadKeygen_NeedsNoChainConfig(t *testing.T) {
+	clearRegEnv(t)
+	t.Setenv("WORKER_KEYSTORE_PASSWORD", "pw")
+	t.Setenv("ENCRYPTION_KEYSTORE_PATH", "/keys/ecdh.key")
+
+	cfg, errs := LoadKeygen()
+	assert.Empty(t, errs, "CHAIN_ID and the contract addresses are not needed to create a key")
+	assert.Equal(t, "/keys/ecdh.key", cfg.EncryptionKeystorePath)
+	assert.Equal(t, "pw", cfg.WorkerKeystorePassword)
+}
+
+func TestLoadKeygen_RequiresPassword(t *testing.T) {
+	clearRegEnv(t)
+
+	cfg, errs := LoadKeygen()
+	assert.Equal(t, []string{"WORKER_KEYSTORE_PASSWORD is required"}, errs)
+	assert.Equal(t, "data/worker-encryption.key", cfg.EncryptionKeystorePath)
+}
