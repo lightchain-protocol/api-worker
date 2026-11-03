@@ -1481,6 +1481,10 @@ func Main() int {
 // logDroppedOptions warns, once at startup, about configured options a
 // model's pinned OpenRouter provider does not take: requests leave them out
 // (as the disputer's re-run does), so they have no effect.
+// The session watcher skips requests it can never claim only when its client
+// reads request terms; keep the chain client implementing it.
+var _ sortition.TermsReader = (*chain.ChainClient)(nil)
+
 func logDroppedOptions(c *openai.Client, models []string, perModel map[string]ollama.ClientOptions, logger *slog.Logger) {
 	if !c.OpenRouter() {
 		return

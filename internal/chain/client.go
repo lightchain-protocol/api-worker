@@ -627,6 +627,42 @@ func (c *ChainClient) ModelFee(ctx context.Context, modelID [32]byte) (*big.Int,
 	return c.sessionManager.QuoteWorkerFee(&bind.CallOpts{Context: ctx}, common.Address{}, modelID)
 }
 
+// QuoteWorkerFee reads what worker would charge per job on modelID: its own
+// price, raised to the floor, or the model's fee when it set none.
+func (c *ChainClient) QuoteWorkerFee(ctx context.Context, worker common.Address, modelID [32]byte) (*big.Int, error) {
+	if err := c.requireSessionManager(); err != nil {
+		return nil, err
+	}
+	return c.sessionManager.QuoteWorkerFee(&bind.CallOpts{Context: ctx}, worker, modelID)
+}
+
+// RequestTerms are the parts of a session request that decide which workers
+// may ever claim it, whatever the sortition draw.
+type RequestTerms struct {
+	ModelID  [32]byte
+	Excluded *big.Int // capability bits a claimer must not declare
+	MaxFee   *big.Int // per-job fee cap; zero = the model's fee
+}
+
+// GetRequestTerms reads a request's model and terms. It fails on a
+// SessionManager without request terms (before worker pricing).
+func (c *ChainClient) GetRequestTerms(ctx context.Context, reqID uint64) (RequestTerms, error) {
+	if err := c.requireSessionManager(); err != nil {
+		return RequestTerms{}, err
+	}
+	opts := &bind.CallOpts{Context: ctx}
+	id := new(big.Int).SetUint64(reqID)
+	r, err := c.sessionManager.GetRequest(opts, id)
+	if err != nil {
+		return RequestTerms{}, fmt.Errorf("getRequest %d: %w", reqID, err)
+	}
+	t, err := c.sessionManager.GetRequestTerms(opts, id)
+	if err != nil {
+		return RequestTerms{}, fmt.Errorf("getRequestTerms %d: %w", reqID, err)
+	}
+	return RequestTerms{ModelID: r.ModelId, Excluded: t.ExcludedCaps, MaxFee: t.MaxFee}, nil
+}
+
 // EligibleNow returns whether `worker` currently clears the sortition threshold for the request.
 func (c *ChainClient) EligibleNow(ctx context.Context, reqID uint64, worker common.Address) (bool, error) {
 	if err := c.requireSessionManager(); err != nil {

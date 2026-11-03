@@ -2,6 +2,7 @@ package sortition
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math/big"
 	"sync/atomic"
@@ -29,6 +30,18 @@ type ClaimClient interface {
 	GetRequiredCapabilities(ctx context.Context, reqID uint64) (*big.Int, error)
 	EligibleNow(ctx context.Context, reqID uint64, worker common.Address) (bool, error)
 	ClaimSession(ctx context.Context, reqID uint64) error
+}
+
+// TermsReader is the optional part of a ClaimClient that reads a request's
+// terms and this worker's quote. eligibleNow is false for a request that
+// excludes a capability the worker declares, or caps the fee below its
+// price, exactly as it is while the sortition draw has not reached the
+// worker yet; with a TermsReader the watcher tells the two apart, says why
+// it will never claim the request, and stops re-checking it.
+type TermsReader interface {
+	GetRequestTerms(ctx context.Context, reqID uint64) (chain.RequestTerms, error)
+	// QuoteWorkerFee with the zero address is the model's fee.
+	QuoteWorkerFee(ctx context.Context, worker common.Address, modelID [32]byte) (*big.Int, error)
 }
 
 // SessionWatcherOpts carries all configuration for a SessionWatcher.
@@ -83,6 +96,9 @@ type SessionWatcher struct {
 	// evaluation (nil = not yet fetched). The mask is immutable per request, so a
 	// successful fetch is cached for every later pass.
 	pending map[uint64]*big.Int
+	// termsChecked holds the pending requests whose terms were already read
+	// (or could not be: a SessionManager without terms), so each is read once.
+	termsChecked map[uint64]bool
 }
 
 // NewSessionWatcher constructs a SessionWatcher from the given options.
@@ -113,6 +129,8 @@ func NewSessionWatcher(o SessionWatcherOpts) *SessionWatcher {
 		ownCaps:  ownCaps,
 		lookback: o.LookbackBlocks,
 		pending:  make(map[uint64]*big.Int),
+
+		termsChecked: make(map[uint64]bool),
 	}
 }
 
@@ -224,12 +242,12 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 		}
 
 		if ri.Status != 0 { // not Open (Claimed=1, Ready=2, Expired=3)
-			delete(w.pending, reqID)
+			w.drop(reqID)
 			continue
 		}
 
 		if uint64(time.Now().Unix()) > ri.Expiry {
-			delete(w.pending, reqID)
+			w.drop(reqID)
 			continue
 		}
 
@@ -251,8 +269,22 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 		if caps.Sign() != 0 && new(big.Int).And(caps, w.ownCaps).Cmp(caps) != 0 {
 			w.log.Debug("skipping request requiring capabilities this worker lacks",
 				"reqId", reqID, "requiredMask", caps.String())
-			delete(w.pending, reqID)
+			w.drop(reqID)
 			continue
+		}
+
+		if tr, ok := w.c.(TermsReader); ok && !w.termsChecked[reqID] {
+			w.termsChecked[reqID] = true
+			reason, err := w.neverClaimable(ctx, tr, reqID)
+			switch {
+			case err != nil:
+				// Fail-open: eligibleNow and the claim tx still decide.
+				w.log.Debug("request terms not read; eligibility decides", "reqId", reqID, "error", err)
+			case reason != "":
+				w.log.Info("skipping session request: "+reason, "reqId", reqID)
+				w.drop(reqID)
+				continue
+			}
 		}
 
 		if int(w.counter.Load()) >= w.maxJobs {
@@ -278,12 +310,48 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 			// Remove optimistically: if our tx lost the race the request's
 			// status will be non-Open on the next pass and it would be pruned
 			// from pending then anyway.
-			delete(w.pending, reqID)
+			w.drop(reqID)
 		}
 		// else: not yet eligible — keep in pending for re-evaluation next pass.
 	}
 
 	return nil
+}
+
+// drop forgets a request.
+func (w *SessionWatcher) drop(reqID uint64) {
+	delete(w.pending, reqID)
+	delete(w.termsChecked, reqID)
+}
+
+// neverClaimable returns why this worker can never claim the request, or ""
+// when the sortition draw alone decides. It mirrors eligibleNow's terms
+// checks: a declared capability the request excludes, and a quote above its
+// fee cap (the model's fee when it set none).
+func (w *SessionWatcher) neverClaimable(ctx context.Context, tr TermsReader, reqID uint64) (string, error) {
+	t, err := tr.GetRequestTerms(ctx, reqID)
+	if err != nil {
+		return "", err
+	}
+	if t.Excluded != nil {
+		if clash := new(big.Int).And(t.Excluded, w.ownCaps); clash.Sign() != 0 {
+			return fmt.Sprintf("it excludes capabilities this worker declares (mask %s)", clash), nil
+		}
+	}
+	quote, err := tr.QuoteWorkerFee(ctx, w.worker, t.ModelID)
+	if err != nil {
+		return "", err
+	}
+	feeCap := t.MaxFee
+	if feeCap == nil || feeCap.Sign() == 0 {
+		if feeCap, err = tr.QuoteWorkerFee(ctx, common.Address{}, t.ModelID); err != nil {
+			return "", err
+		}
+	}
+	if quote.Cmp(feeCap) > 0 {
+		return fmt.Sprintf("its fee cap %s wei is below this worker's price %s wei", feeCap, quote), nil
+	}
+	return "", nil
 }
 
 // reseed adds every SessionRequested event in the last w.lookback blocks up to
