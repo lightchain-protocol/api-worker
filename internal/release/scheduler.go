@@ -169,8 +169,10 @@ func (s *Scheduler) tick(ctx context.Context) {
 		return
 	}
 
+	// out_of_backoff counts jobs partition will check, not jobs releasable
+	// now: one still inside its dispute window is checked and kept.
 	s.logger.Debug("scheduler: firing release cycle",
-		"ready_now", readyNow,
+		"out_of_backoff", readyNow,
 		"pending_total", len(pending),
 		"due_by_time", dueByTime,
 		"head_block", head.Number,
@@ -226,6 +228,8 @@ func (s *Scheduler) runReleaseCycle(ctx context.Context, head chain.HeadInfo, wi
 	}
 
 	if len(releaseBatch) == 0 {
+		s.logger.Debug("scheduler: nothing releasable yet; jobs wait for their dispute window or resolution",
+			"checked", len(candidates), "dropped", len(dropIDs), "head_block", head.Number)
 		s.recordAttempt(ctx, head.Timestamp)
 		return result
 	}
