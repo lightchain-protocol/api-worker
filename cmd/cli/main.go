@@ -511,6 +511,7 @@ func newPreflightHandler(
 		LoadECDHKey: keystore.Load,
 		OllamaURL:   ollamaURL(cfg),
 		BeaconURL:   cfg.BeaconAPIURL,
+		BlobMode:    os.Getenv("BLOB_MODE"),
 		Out:         os.Stdout,
 	}
 	if cfg.InferenceBackend == config.BackendOpenAI {

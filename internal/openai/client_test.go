@@ -402,3 +402,18 @@ func TestVerifyModels(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "llama3.2:3b (as llama3.2:3b)")
 }
+
+func TestVerifyModels_UntaggedMatchesLatest(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		// Ollama's /v1/models lists every model with its tag.
+		_, _ = fmt.Fprint(w, `{"data":[{"id":"llama3-8b:latest"},{"id":"qwen3:8b"},{"id":"org/model:latest"}]}`)
+	}, ollama.ClientOptions{})
+
+	require.NoError(t, client.VerifyModels(context.Background(), []string{"llama3-8b", "llama3-8b:latest", "qwen3:8b", "org/model"}),
+		"an untagged name is served as :latest")
+	err := client.VerifyModels(context.Background(), []string{"qwen3"})
+	require.Error(t, err, "only :latest stands in for no tag")
+	err = client.VerifyModels(context.Background(), []string{"llama3-8b:q4"})
+	require.Error(t, err, "a tagged name must match exactly")
+}

@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -103,6 +104,10 @@ type PreflightHandler struct {
 	OllamaURL string       // "" = skip
 	BeaconURL string       // "" = skip
 	HTTP      *http.Client // nil = 10 s default
+
+	// BlobMode is BLOB_MODE. "redis" moves blobs through Redis, so no beacon
+	// is used and the beacon check is skipped.
+	BlobMode string
 
 	// InferenceAPI replaces the Ollama probe for an INFERENCE_BACKEND=openai
 	// worker. nil = probe Ollama. It must carry the options jobs are sent
@@ -499,6 +504,10 @@ func (h *PreflightHandler) checkRoutePins(r *report) {
 }
 
 func (h *PreflightHandler) checkBeacon(ctx context.Context, r *report) {
+	if strings.EqualFold(strings.TrimSpace(h.BlobMode), "redis") {
+		r.skip("beacon", "BLOB_MODE=redis: blobs go through Redis, no beacon is used")
+		return
+	}
 	if h.BeaconURL == "" {
 		r.skip("beacon", "BEACON_API_URL not set")
 		return
@@ -522,7 +531,42 @@ func (h *PreflightHandler) checkBeacon(ctx context.Context, r *report) {
 		r.failf("beacon", "%s is not a beacon API (bad /eth/v1/node/version body: %v)", h.BeaconURL, err)
 		return
 	}
-	r.pass("beacon", "%s", v.Data.Version)
+	chainID, err := h.beaconChainID(ctx)
+	switch {
+	case err != nil:
+		r.warn("beacon", "%s, chain not checked: %v", v.Data.Version, err)
+	case chainID != h.ChainID:
+		r.failf("beacon", "%s serves chain %d, not CHAIN_ID=%d: wrong BEACON_API_URL?", h.BeaconURL, chainID, h.ChainID)
+	default:
+		r.pass("beacon", "%s, chain %d", v.Data.Version, chainID)
+	}
+}
+
+// beaconChainID reads the execution chain id the beacon node follows
+// (GET /eth/v1/config/deposit_contract). A beacon answering for another
+// network passes the version probe, and its blobs are not this chain's.
+func (h *PreflightHandler) beaconChainID(ctx context.Context) (int64, error) {
+	resp, err := httpGet(ctx, h.HTTP, strings.TrimRight(h.BeaconURL, "/")+"/eth/v1/config/deposit_contract")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("deposit_contract returned %d", resp.StatusCode)
+	}
+	var body struct {
+		Data struct {
+			ChainID string `json:"chain_id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return 0, fmt.Errorf("decode deposit_contract: %w", err)
+	}
+	id, err := strconv.ParseInt(body.Data.ChainID, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("deposit_contract chain_id %q: %w", body.Data.ChainID, err)
+	}
+	return id, nil
 }
 
 func httpGet(ctx context.Context, c *http.Client, url string) (*http.Response, error) {

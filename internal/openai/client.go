@@ -554,6 +554,18 @@ func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
+// isServed reports whether served lists id. An untagged id also matches
+// id:latest: Ollama lists every model with its tag but serves the bare name
+// as :latest, so a route "llama3-8b" works although only
+// "llama3-8b:latest" is listed.
+func isServed(served []string, id string) bool {
+	if slices.Contains(served, id) {
+		return true
+	}
+	base := id[strings.LastIndex(id, "/")+1:]
+	return !strings.Contains(base, ":") && slices.Contains(served, id+":latest")
+}
+
 // VerifyModels checks that the endpoint serves the provider model behind
 // every name in models.
 func (c *Client) VerifyModels(ctx context.Context, models []string) error {
@@ -563,7 +575,7 @@ func (c *Client) VerifyModels(ctx context.Context, models []string) error {
 	}
 	var missing []string
 	for _, name := range models {
-		if id := c.ProviderModel(name); !slices.Contains(served, id) {
+		if id := c.ProviderModel(name); !isServed(served, id) {
 			missing = append(missing, fmt.Sprintf("%s (as %s)", name, id))
 		}
 	}
