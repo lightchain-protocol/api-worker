@@ -33,12 +33,16 @@ set -a; . ./.env; set +a
 
 On OpenRouter one model id is served by several providers, at different quantizations and on different engines, and OpenRouter moves requests between them. A pinned route (`@provider`, optionally `:quantization`) goes to exactly one provider, never falls back to another, only to providers that honour every request parameter (the seed among them), and only to providers that do not keep prompts (`data_collection: deny`). A quantization alone (`model@:fp8`) is not a pin: OpenRouter can still pick any provider serving that precision. Pin every model to the route the disputer uses as its reference: `preflight` warns about each unpinned model, and the worker logs it at startup. `preflight` also sends one test completion per model with your job options, so a pinned provider that rejects one of them fails there, not on every job.
 
-| On-chain name | OpenRouter model |
-|---|---|
-| `gpt-oss:20b` | `openai/gpt-oss-20b` |
-| `gpt-oss:120b` | `openai/gpt-oss-120b` |
-| `qwen3-vl:8b` | `qwen/qwen3-vl-8b-instruct` |
-| `gemma4:26b` | `google/gemma-4-26b-a4b-it` |
+The devnet disputer's reference routes:
+
+| On-chain name | Route | Provider takes |
+|---|---|---|
+| `gpt-oss:20b` | `openai/gpt-oss-20b@coreweave:fp4` | seed, `reasoning`, `reasoning_effort` |
+| `gpt-oss:120b` | `openai/gpt-oss-120b@coreweave:fp4` | seed, `reasoning`, `reasoning_effort` |
+| `qwen3-vl:8b` | `qwen/qwen3-vl-8b-instruct@parasail:bf16` | seed only (the model's one provider) |
+| `gemma4:26b` | `google/gemma-4-26b-a4b-it@coreweave:bf16` | seed, `reasoning` |
+
+A pinned provider refuses a request carrying a parameter it does not take, so the worker looks each route's parameters up on OpenRouter's endpoints API and leaves out a think level (`reasoning_effort`) or `OLLAMA_THINK=false` (`reasoning`) the provider does not take. The disputer leaves out the same ones, so the job and its re-run stay the same request. The worker logs what it leaves out at startup, and `preflight` lists it, and fails a route no endpoint serves. Give a think level only to models whose provider takes it: `gpt-oss` here.
 
 Generation options must match too. The disputer re-runs a job with its own `DISPUTER_API_NUM_PREDICT` (default 1024, the worker's `OLLAMA_NUM_PREDICT` default) and `DISPUTER_API_MODEL_OPTIONS`, which takes your `MODEL_OPTIONS` line verbatim. A worker that sends a different `max_tokens`, think level or temperature generates a different answer than the reference, and can lose a dispute although it served the right weights. Keep `OLLAMA_THINK` equal to the disputer's `DISPUTER_API_THINK` (both default to false, which turns reasoning off on OpenRouter for models without a think level).
 
@@ -50,6 +54,7 @@ By default a worker earns the model's on-chain fee. `WORKER_PRICES` sets your ow
 
 - A consumer's request carries a fee cap (`maxFee`). A plain `requestSession` is capped at the model's fee, so a worker priced above it can only claim requests that allow more.
 - Your price is locked when you claim a session: changing it later does not change what an open session pays. A session claimed at the on-chain fee (no price set) follows that fee, so a governance change applies to it as before.
+- Prices must be at least the on-chain floor, `SessionManager.minWorkerPrice(model)`: half the model's fee unless governance sets another share (`setMinPriceBps`). The floor keeps a job's dispute bond and protocol shares meaningful. The worker reads it at startup and does not send a price below it; a price a later fee increase leaves below the floor is charged at the floor.
 - Prices are capped at 2^96-1 wei, the largest fee a job can escrow.
 - You pay your provider per token and earn per job (80% of the fee after the dispute window). Price long-answer models with that in mind.
 

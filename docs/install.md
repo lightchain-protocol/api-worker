@@ -41,8 +41,9 @@ INFERENCE_BACKEND=openai
 INFERENCE_API_URL=https://openrouter.ai/api/v1
 INFERENCE_API_KEY=sk-or-v1-...
 # on-chain name = route, separated by ";". A route is provider-model[@provider[:quantization]]
-INFERENCE_API_MODELS=gpt-oss:20b=openai/gpt-oss-20b@<provider>:<quantization>;qwen3-vl:8b=qwen/qwen3-vl-8b-instruct@<provider>
-# reasoning models need room to think before they answer
+# the devnet disputer's reference routes
+INFERENCE_API_MODELS=gpt-oss:20b=openai/gpt-oss-20b@coreweave:fp4;qwen3-vl:8b=qwen/qwen3-vl-8b-instruct@parasail:bf16
+# reasoning models need room to think before they answer; only gpt-oss's provider takes a think level
 MODEL_OPTIONS=gpt-oss:20b:num_predict=4096,think=low
 # optional: your per-job price per model, in wei (default: the model's on-chain fee)
 # WORKER_PRICES=gpt-oss:20b=2000000000000000
@@ -56,7 +57,8 @@ API workers run on devnet only for now; see the [README](../README.md) for the d
 - The worker declares the `api-inference` capability on chain. Consumers whose prompts must stay on the worker exclude it, and the disputer audits it against the hosted reference instead of a local model.
 - **Use the disputer's generation options.** It re-runs a job with `DISPUTER_API_NUM_PREDICT` (default 1024) and `DISPUTER_API_MODEL_OPTIONS`, in `MODEL_OPTIONS` syntax. Keep `OLLAMA_NUM_PREDICT`, `MODEL_OPTIONS` and `OLLAMA_THINK` identical to those and to `DISPUTER_API_THINK` (default false): a different `max_tokens`, think level or temperature changes the answer and can lose a dispute.
 - Every job is sent with temperature 0 and a fixed seed, like the Ollama path. `OLLAMA_TIMEOUT`, `OLLAMA_NUM_PREDICT` (sent as `max_tokens`) and `MODEL_OPTIONS` apply to the API too; on OpenRouter `OLLAMA_THINK=false` (the default) turns reasoning off. `num_ctx` does not apply, because the provider sets it itself.
-- `preflight` checks that the API serves every mapped model, runs one single-token completion per model to prove the key and the route work, and warns about each unpinned model.
+- A pinned provider refuses a request with a parameter it does not take. The worker looks the route's parameters up and leaves out a think level or `OLLAMA_THINK=false` its provider does not take (qwen3-vl-8b's takes neither, gemma-4's no think level), and the disputer leaves out the same. The worker logs what it leaves out at startup.
+- `preflight` checks that the API serves every mapped model, lists the options each pinned provider does not take (and fails a route no endpoint serves), runs one single-token completion per model to prove the key and the route work, and warns about each unpinned model.
 - The key stays on your host, in the `chmod 600` env file. You pay the provider for every job you serve, so check its per-token price against the model's on-chain fee, or set your own with `WORKER_PRICES`, before you register.
 - Your provider's terms apply to how you use your key; some restrict reselling their output.
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/lightchain/pkg/inferenceapi"
 
 	"github.com/lightchain/worker/internal/chain"
 	"github.com/lightchain/worker/internal/ollama"
@@ -443,6 +444,37 @@ func (h *PreflightHandler) checkInferenceAPI(ctx context.Context, r *report) {
 	}
 	r.pass("api", "%d model(s) served, key accepted", len(h.ModelNames))
 	h.checkRoutePins(r)
+	h.checkRouteOptions(ctx, r)
+}
+
+// checkRouteOptions reports the configured options a model's pinned provider
+// does not take: every request, and the disputer's re-run, leaves them out,
+// so they have no effect. A route no endpoint serves fails.
+func (h *PreflightHandler) checkRouteOptions(ctx context.Context, r *report) {
+	if !h.InferenceAPI.OpenRouter() {
+		return
+	}
+	var notes []string
+	for _, name := range h.ModelNames {
+		client := h.InferenceAPI.WithOverrides(func(o *ollama.ClientOptions) { o.Override(h.ModelOptions[name]) })
+		dropped, err := client.DroppedOptions(ctx, name)
+		if errors.Is(err, inferenceapi.ErrNoEndpoint) {
+			r.failf("options", "%s (%s): no OpenRouter endpoint serves this route", name, h.InferenceAPI.Route(name))
+			return
+		}
+		if err != nil {
+			r.warn("options", "%s: provider parameters unknown (%v); jobs send every option", name, err)
+			return
+		}
+		if len(dropped) > 0 {
+			notes = append(notes, fmt.Sprintf("%s: %s", name, strings.Join(dropped, ", ")))
+		}
+	}
+	if len(notes) > 0 {
+		r.warn("options", "not taken by the pinned provider, so never sent: %s", strings.Join(notes, "; "))
+		return
+	}
+	r.pass("options", "every option is taken by its provider")
 }
 
 // checkRoutePins warns about models OpenRouter may route to any provider.

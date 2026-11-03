@@ -51,6 +51,10 @@ type Client struct {
 	openRouter bool
 	httpClient *http.Client
 	opts       ollama.ClientOptions
+	// params holds what each route's endpoints accept (OpenRouter only;
+	// nil elsewhere, which sends every option). Shared by WithOverrides
+	// copies.
+	params *inferenceapi.ParamsCache
 }
 
 // NewClient creates a client for baseURL (for example
@@ -59,7 +63,7 @@ type Client struct {
 // empty for a local server that needs none.
 func NewClient(baseURL, apiKey string, models map[string]inferenceapi.Route, timeout time.Duration, opts ollama.ClientOptions) *Client {
 	baseURL = strings.TrimRight(baseURL, "/")
-	return &Client{
+	c := &Client{
 		baseURL:    baseURL,
 		apiKey:     apiKey,
 		models:     models,
@@ -67,6 +71,51 @@ func NewClient(baseURL, apiKey string, models map[string]inferenceapi.Route, tim
 		httpClient: &http.Client{Timeout: timeout},
 		opts:       opts,
 	}
+	if c.openRouter {
+		c.params = inferenceapi.NewParamsCache(c.httpClient, baseURL, apiKey)
+	}
+	return c
+}
+
+// AsOpenRouter returns a copy that treats its endpoint as OpenRouter: route
+// pins and the reasoning object apply, and provider parameters are looked up
+// there. For an OpenRouter proxy or mirror under another host, and tests.
+func (c *Client) AsOpenRouter() *Client {
+	next := *c
+	next.openRouter = true
+	next.params = inferenceapi.NewParamsCache(c.httpClient, c.baseURL, c.apiKey)
+	return &next
+}
+
+// paramsFor returns what model's route accepts, nil when not known (not
+// OpenRouter, or the lookup failed and is retried on the next request).
+func (c *Client) paramsFor(ctx context.Context, model string) inferenceapi.Params {
+	if c.params == nil {
+		return nil
+	}
+	p, _ := c.params.Get(ctx, c.Route(model))
+	return p
+}
+
+// DroppedOptions lists the configured options model's provider does not
+// accept, which every request leaves out; the disputer's re-run leaves them
+// out too. An error means the lookup failed: requests then send everything.
+func (c *Client) DroppedOptions(ctx context.Context, model string) ([]string, error) {
+	if c.params == nil {
+		return nil, nil
+	}
+	p, err := c.params.Get(ctx, c.Route(model))
+	if err != nil {
+		return nil, err
+	}
+	var dropped []string
+	if c.opts.ThinkLevel != "" && !p.Accepts("reasoning_effort") {
+		dropped = append(dropped, "think="+c.opts.ThinkLevel+" (reasoning_effort)")
+	}
+	if c.opts.ThinkLevel == "" && c.opts.Think != nil && !*c.opts.Think && !p.Accepts("reasoning") {
+		dropped = append(dropped, "OLLAMA_THINK=false (reasoning)")
+	}
+	return dropped, nil
 }
 
 // OpenRouter reports whether the client talks to OpenRouter, where a route's
@@ -208,7 +257,7 @@ func (c *Client) Generate(ctx context.Context, model, prompt string) (string, er
 
 // Chat sends a multi-turn conversation and returns the assistant's answer.
 func (c *Client) Chat(ctx context.Context, model string, messages []ollama.ChatMessage) (string, error) {
-	resp, err := c.post(ctx, c.request(model, messages, false))
+	resp, err := c.post(ctx, c.request(ctx, model, messages, false))
 	if err != nil {
 		return "", err
 	}
@@ -242,7 +291,7 @@ func (c *Client) GenerateStream(ctx context.Context, model, prompt string, image
 // only to OnThinking, because the answer is what completeJob commits to.
 func (c *Client) ChatStream(ctx context.Context, model string, messages []ollama.ChatMessage, h ollama.StreamHandlers) (string, ollama.StreamStats, error) {
 	start := time.Now()
-	resp, err := c.post(ctx, c.request(model, messages, true))
+	resp, err := c.post(ctx, c.request(ctx, model, messages, true))
 	if err != nil {
 		return "", ollama.StreamStats{}, err
 	}
@@ -333,8 +382,9 @@ func (c *Client) ChatStream(ctx context.Context, model string, messages []ollama
 	return full.String(), stats, nil
 }
 
-func (c *Client) request(model string, messages []ollama.ChatMessage, stream bool) chatRequest {
+func (c *Client) request(ctx context.Context, model string, messages []ollama.ChatMessage, stream bool) chatRequest {
 	route := c.Route(model)
+	params := c.paramsFor(ctx, model)
 	req := chatRequest{
 		Model:    route.Model,
 		Messages: make([]message, 0, len(messages)),
@@ -352,6 +402,15 @@ func (c *Client) request(model string, messages []ollama.ChatMessage, stream boo
 	// Ollama's think=false. ThinkLevel takes precedence, as it does there.
 	if c.openRouter && c.opts.ThinkLevel == "" && c.opts.Think != nil && !*c.opts.Think {
 		req.Reasoning = &reasoning{Enabled: false}
+	}
+	// A pinned route requires its provider to take every parameter sent, so
+	// one it does not list would fail the request; the disputer drops the
+	// same ones (inferenceapi.Params).
+	if !params.Accepts("reasoning") {
+		req.Reasoning = nil
+	}
+	if !params.Accepts("reasoning_effort") {
+		req.ReasoningEffort = ""
 	}
 	if c.opts.Temperature != nil {
 		req.Temperature = *c.opts.Temperature

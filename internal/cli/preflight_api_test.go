@@ -136,3 +136,39 @@ func TestPreflightInferenceAPI_SendsTheJobsOptions(t *testing.T) {
 	assert.Equal(t, "low", body["reasoning_effort"])
 	assert.InDelta(t, 0.3, body["temperature"], 0)
 }
+
+func TestPreflightRouteOptions(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models/qwen/qwen3-vl-8b-instruct/endpoints":
+			_, _ = fmt.Fprint(w, `{"data":{"endpoints":[{"tag":"parasail/bf16","quantization":"bf16","supported_parameters":["max_tokens","seed"]}]}}`)
+		case "/models/openai/gpt-oss-20b/endpoints":
+			_, _ = fmt.Fprint(w, `{"data":{"endpoints":[{"tag":"coreweave/fp4","quantization":"fp4","supported_parameters":["max_tokens","seed","reasoning","reasoning_effort"]}]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	routes := map[string]inferenceapi.Route{
+		"qwen3-vl:8b":  {Model: "qwen/qwen3-vl-8b-instruct", Provider: "parasail", Quantization: "bf16"},
+		"gpt-oss:20b":  {Model: "openai/gpt-oss-20b", Provider: "coreweave", Quantization: "fp4"},
+		"gpt-oss:120b": {Model: "openai/gpt-oss-20b", Provider: "coreweave", Quantization: "fp8"}, // no such endpoint
+	}
+	run := func(models []string) string {
+		var out bytes.Buffer
+		h := &PreflightHandler{
+			ModelNames: models,
+			InferenceAPI: openai.NewClient(srv.URL, "", routes, time.Second,
+				ollama.ClientOptions{Think: ollama.ThinkSetting(false)}).AsOpenRouter(),
+			ModelOptions: map[string]ollama.ClientOptions{"gpt-oss:20b": {ThinkLevel: "low"}},
+		}
+		h.checkRouteOptions(context.Background(), &report{out: &out})
+		return out.String()
+	}
+
+	assert.Contains(t, run([]string{"gpt-oss:20b"}), "[PASS] options")
+	assert.Contains(t, run([]string{"gpt-oss:20b", "qwen3-vl:8b"}),
+		"[WARN] options    not taken by the pinned provider, so never sent: qwen3-vl:8b: OLLAMA_THINK=false (reasoning)")
+	assert.Contains(t, run([]string{"gpt-oss:120b"}), "[FAIL] options    gpt-oss:120b (openai/gpt-oss-20b@coreweave:fp8): no OpenRouter endpoint serves this route")
+}

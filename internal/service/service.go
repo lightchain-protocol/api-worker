@@ -305,6 +305,7 @@ func New(cfg *config.Config) (*Service, error) {
 			logger.Warn("models not pinned to a provider: OpenRouter may serve them from other weights than the disputer re-runs them on",
 				"models", unpinned, "hint", "INFERENCE_API_MODELS name=model@provider:quantization")
 		}
+		logDroppedOptions(apiClient, cfg.SupportedModels, cfg.ModelOptions, logger)
 		inferenceClient = apiClient
 	} else {
 		// keep_alive and the options object ride in every request body, so
@@ -1475,4 +1476,25 @@ func Main() int {
 		return 1
 	}
 	return 0
+}
+
+// logDroppedOptions warns, once at startup, about configured options a
+// model's pinned OpenRouter provider does not take: requests leave them out
+// (as the disputer's re-run does), so they have no effect.
+func logDroppedOptions(c *openai.Client, models []string, perModel map[string]ollama.ClientOptions, logger *slog.Logger) {
+	if !c.OpenRouter() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, name := range models {
+		client := c.WithOverrides(func(o *ollama.ClientOptions) { o.Override(perModel[name]) })
+		dropped, err := client.DroppedOptions(ctx, name)
+		switch {
+		case err != nil:
+			logger.Warn("provider parameters unknown; jobs send every option", "model", name, "error", err)
+		case len(dropped) > 0:
+			logger.Warn("options not taken by the pinned provider are left out of every request", "model", name, "options", dropped)
+		}
+	}
 }

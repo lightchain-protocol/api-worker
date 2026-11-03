@@ -610,6 +610,23 @@ func (c *ChainClient) GetWorkerPrice(ctx context.Context, worker common.Address,
 	return c.sessionManager.GetWorkerPrice(&bind.CallOpts{Context: ctx}, worker, modelID)
 }
 
+// MinWorkerPrice reads the lowest own price SessionManager accepts for a model.
+func (c *ChainClient) MinWorkerPrice(ctx context.Context, modelID [32]byte) (*big.Int, error) {
+	if err := c.requireSessionManager(); err != nil {
+		return nil, err
+	}
+	return c.sessionManager.MinWorkerPrice(&bind.CallOpts{Context: ctx}, modelID)
+}
+
+// ModelFee reads a model's governance fee: the quote for a worker that set
+// no price of its own (the zero address never does).
+func (c *ChainClient) ModelFee(ctx context.Context, modelID [32]byte) (*big.Int, error) {
+	if err := c.requireSessionManager(); err != nil {
+		return nil, err
+	}
+	return c.sessionManager.QuoteWorkerFee(&bind.CallOpts{Context: ctx}, common.Address{}, modelID)
+}
+
 // EligibleNow returns whether `worker` currently clears the sortition threshold for the request.
 func (c *ChainClient) EligibleNow(ctx context.Context, reqID uint64, worker common.Address) (bool, error) {
 	if err := c.requireSessionManager(); err != nil {

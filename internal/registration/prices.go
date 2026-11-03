@@ -20,6 +20,8 @@ const priceTimeout = 30 * time.Second
 type PriceClient interface {
 	GetWorkerPrice(ctx context.Context, worker common.Address, modelID [32]byte) (*big.Int, error)
 	SetWorkerPrice(ctx context.Context, modelID [32]byte, price *big.Int) error
+	MinWorkerPrice(ctx context.Context, modelID [32]byte) (*big.Int, error)
+	ModelFee(ctx context.Context, modelID [32]byte) (*big.Int, error)
 }
 
 // EnsurePrices declares WORKER_PRICES on chain: for every configured model
@@ -50,6 +52,11 @@ func ensurePrice(ctx context.Context, client PriceClient, worker common.Address,
 		logger.Warn("worker price read failed; skipping declaration", "model", name, "error", err)
 		return
 	}
+	if want.Sign() != 0 {
+		if !priceAllowed(ctx, client, name, modelID, want, logger) {
+			return
+		}
+	}
 	if current.Cmp(want) == 0 {
 		return
 	}
@@ -60,4 +67,26 @@ func ensurePrice(ctx context.Context, client PriceClient, worker common.Address,
 		return
 	}
 	logger.Info("declared worker price on-chain", "model", name, "priceWei", want.String(), "previousWei", current.String())
+}
+
+// priceAllowed checks a price against the chain's floor before sending it
+// (setWorkerPrice reverts below it), and warns about a price above the
+// governance fee: plain requests are capped at that fee, so only requests
+// whose maxFee allows more can be claimed. A read failure lets the tx decide.
+func priceAllowed(ctx context.Context, client PriceClient, name string, modelID [32]byte, want *big.Int, logger *slog.Logger) bool {
+	floor, err := client.MinWorkerPrice(ctx, modelID)
+	if err != nil {
+		logger.Warn("worker price floor read failed; sending the price anyway", "model", name, "error", err)
+	} else if want.Cmp(floor) < 0 {
+		logger.Error("WORKER_PRICES is below the on-chain floor; price not declared",
+			"model", name, "priceWei", want.String(), "minWei", floor.String(),
+			"hint", "raise it to at least minWei, or remove it to earn the model's fee")
+		return false
+	}
+	fee, err := client.ModelFee(ctx, modelID)
+	if err == nil && want.Cmp(fee) > 0 {
+		logger.Warn("WORKER_PRICES is above the model's fee: plain requests are capped at the fee, so only requests with a higher maxFee can be claimed",
+			"model", name, "priceWei", want.String(), "feeWei", fee.String())
+	}
+	return true
 }
