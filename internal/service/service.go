@@ -849,6 +849,9 @@ func New(cfg *config.Config) (*Service, error) {
 			Logger:          logger,
 			OwnCapabilities: ownCaps,
 			LookbackBlocks:  cfg.SortitionSessionLookbackBlocks,
+
+			AdoptTimeoutBlocks: cfg.SortitionAdoptTimeoutBlocks,
+			DeclineWhenFull:    cfg.SortitionDeclineWhenFull,
 		})
 		jobWatcher = sortition.NewJobWatcher(sortition.JobWatcherOpts{
 			Client:            chainClient,

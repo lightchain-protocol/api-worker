@@ -44,6 +44,17 @@ type TermsReader interface {
 	QuoteWorkerFee(ctx context.Context, worker common.Address, modelID [32]byte) (*big.Int, error)
 }
 
+// LifecycleClient is the optional part of a ClaimClient for a SessionManager
+// with chosen workers and claim slots: a request can name the worker it
+// wants, that worker can turn it down, and a claim the requester never adopts
+// can be given back. Without it the watcher claims exactly as before.
+type LifecycleClient interface {
+	// GetChosenWorker is the worker a request named (zero = any worker).
+	GetChosenWorker(ctx context.Context, reqID uint64) (common.Address, error)
+	DeclineSession(ctx context.Context, reqID uint64) error
+	ReleaseClaim(ctx context.Context, reqID uint64) error
+}
+
 // SessionWatcherOpts carries all configuration for a SessionWatcher.
 type SessionWatcherOpts struct {
 	Client        ClaimClient
@@ -67,6 +78,16 @@ type SessionWatcherOpts struct {
 	// but callers may request longer, so raise it where they do. Zero disables
 	// the look-back.
 	LookbackBlocks uint64
+	// AdoptTimeoutBlocks is how many blocks a claim may wait for its requester
+	// to adopt it before the worker gives it back (releaseClaim). An unadopted
+	// claim holds one of the worker's capacity slots on chain, so a requester
+	// that never adopts — or spams requests — would otherwise block it. Zero
+	// disables the release.
+	AdoptTimeoutBlocks uint64
+	// DeclineWhenFull makes the worker turn down (declineSession) a request
+	// that named it while it is at capacity, or that it can never serve, so the
+	// requester is re-routed at once instead of waiting.
+	DeclineWhenFull bool
 }
 
 // SessionWatcher polls the chain for SessionRequested events and claims
@@ -99,6 +120,14 @@ type SessionWatcher struct {
 	// termsChecked holds the pending requests whose terms were already read
 	// (or could not be: a SessionManager without terms), so each is read once.
 	termsChecked map[uint64]bool
+
+	adoptTimeout    uint64
+	declineWhenFull bool
+	// chosen caches each pending request's chosen worker (immutable once set).
+	chosen map[uint64]common.Address
+	// claims maps a request this worker claimed to the head block it claimed
+	// at, until the requester adopts it or the worker releases it.
+	claims map[uint64]uint64
 }
 
 // NewSessionWatcher constructs a SessionWatcher from the given options.
@@ -131,6 +160,11 @@ func NewSessionWatcher(o SessionWatcherOpts) *SessionWatcher {
 		pending:  make(map[uint64]*big.Int),
 
 		termsChecked: make(map[uint64]bool),
+
+		adoptTimeout:    o.AdoptTimeoutBlocks,
+		declineWhenFull: o.DeclineWhenFull,
+		chosen:          make(map[uint64]common.Address),
+		claims:          make(map[uint64]uint64),
 	}
 }
 
@@ -282,15 +316,22 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 				w.log.Debug("request terms not read; eligibility decides", "reqId", reqID, "error", err)
 			case reason != "":
 				w.log.Info("skipping session request: "+reason, "reqId", reqID)
+				// A request that named this worker waits on it alone (or until
+				// its fallback): turn it down so the requester is re-routed.
+				w.declineIfMine(ctx, reqID, "cannot serve it: "+reason)
 				w.drop(reqID)
 				continue
 			}
 		}
 
 		if int(w.counter.Load()) >= w.maxJobs {
-			// At capacity — stop evaluating; all pending requests are
-			// preserved and will be re-tried next pass.
-			break
+			// At capacity: a request that named this worker is turned down so it
+			// does not wait for us; every other request stays pending and is
+			// re-tried next pass.
+			if w.declineIfMine(ctx, reqID, "at capacity") {
+				w.drop(reqID)
+			}
+			continue
 		}
 
 		ok, err := w.c.EligibleNow(ctx, reqID, w.worker)
@@ -306,6 +347,7 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 				w.log.Debug("claim not landed", "reqId", reqID, "error", err)
 			} else {
 				w.log.Info("claimed session request", "reqId", reqID)
+				w.claims[reqID] = head.Number
 			}
 			// Remove optimistically: if our tx lost the race the request's
 			// status will be non-Open on the next pass and it would be pruned
@@ -315,13 +357,82 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 		// else: not yet eligible — keep in pending for re-evaluation next pass.
 	}
 
+	// Phase 3: give back claims the requester never adopted.
+	w.releaseStaleClaims(ctx, head.Number)
 	return nil
+}
+
+// chosenFor returns the worker a request named (zero = any), cached. ok is
+// false when the chain cannot say (no LifecycleClient, or a read error).
+func (w *SessionWatcher) chosenFor(ctx context.Context, lc LifecycleClient, reqID uint64) (common.Address, bool) {
+	if c, cached := w.chosen[reqID]; cached {
+		return c, true
+	}
+	c, err := lc.GetChosenWorker(ctx, reqID)
+	if err != nil {
+		w.log.Debug("chosen worker not read", "reqId", reqID, "error", err)
+		return common.Address{}, false
+	}
+	w.chosen[reqID] = c
+	return c, true
+}
+
+// declineIfMine turns down an open request that named this worker, when
+// DeclineWhenFull is on. It reports whether it declined.
+func (w *SessionWatcher) declineIfMine(ctx context.Context, reqID uint64, why string) bool {
+	lc, ok := w.c.(LifecycleClient)
+	if !ok || !w.declineWhenFull {
+		return false
+	}
+	c, ok := w.chosenFor(ctx, lc, reqID)
+	if !ok || c != w.worker {
+		return false
+	}
+	if err := lc.DeclineSession(ctx, reqID); err != nil {
+		w.log.Warn("declineSession failed", "reqId", reqID, "reason", why, "error", err)
+		return false
+	}
+	w.log.Info("declined a session request that named this worker", "reqId", reqID, "reason", why)
+	return true
+}
+
+// releaseStaleClaims gives back (releaseClaim) every claim of this worker that
+// is still waiting for its requester AdoptTimeoutBlocks after it was claimed,
+// freeing the capacity slot it holds on chain. Claims that were adopted, or
+// closed some other way, are forgotten.
+func (w *SessionWatcher) releaseStaleClaims(ctx context.Context, head uint64) {
+	lc, ok := w.c.(LifecycleClient)
+	if !ok || w.adoptTimeout == 0 {
+		return
+	}
+	for reqID, at := range w.claims {
+		if head < at+w.adoptTimeout {
+			continue
+		}
+		ri, err := w.c.GetRequestInfo(ctx, reqID)
+		if err != nil {
+			w.log.Warn("getRequestInfo failed for a claim", "reqId", reqID, "error", err)
+			continue
+		}
+		if ri.Status != 1 || ri.Worker != w.worker { // adopted, closed, or not ours
+			delete(w.claims, reqID)
+			continue
+		}
+		if err := lc.ReleaseClaim(ctx, reqID); err != nil {
+			w.log.Warn("releaseClaim failed", "reqId", reqID, "error", err)
+			continue
+		}
+		w.log.Info("released a claim its requester never adopted", "reqId", reqID,
+			"claimedAtBlock", at, "waitedBlocks", head-at)
+		delete(w.claims, reqID)
+	}
 }
 
 // drop forgets a request.
 func (w *SessionWatcher) drop(reqID uint64) {
 	delete(w.pending, reqID)
 	delete(w.termsChecked, reqID)
+	delete(w.chosen, reqID)
 }
 
 // neverClaimable returns why this worker can never claim the request, or ""
@@ -332,6 +443,9 @@ func (w *SessionWatcher) neverClaimable(ctx context.Context, tr TermsReader, req
 	t, err := tr.GetRequestTerms(ctx, reqID)
 	if err != nil {
 		return "", err
+	}
+	if t.Worker != (common.Address{}) && t.Worker != w.worker && t.FallbackBlocks == 0 {
+		return fmt.Sprintf("it named worker %s and nobody else", t.Worker.Hex()), nil
 	}
 	if t.Excluded != nil {
 		if clash := new(big.Int).And(t.Excluded, w.ownCaps); clash.Sign() != 0 {

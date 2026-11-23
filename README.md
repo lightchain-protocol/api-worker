@@ -57,6 +57,15 @@ By default a worker earns the model's on-chain fee. `WORKER_PRICES` sets your ow
 - Prices must be at least the on-chain floor, `SessionManager.minWorkerPrice(model)`: half the model's fee unless governance sets another share (`setMinPriceBps`). The floor keeps a job's dispute bond and protocol shares meaningful. The worker reads it at startup and does not send a price below it; a price a later fee increase leaves below the floor is charged at the floor.
 - Prices are capped at 2^96-1 wei, the largest fee a job can escrow.
 - You pay your provider per token and earn per job (80% of the fee after the dispute window). Price long-answer models with that in mind.
+- Cheaper workers get the first chance at a request. When governance turns price priority on (`priceDelayBlocks`), a worker at the floor can claim from the first block, and one at the cap up to that many blocks later. A worker in between waits in proportion. Within its window the usual stake- and reputation-weighted draw still applies.
+
+## Requests that name a worker
+
+A consumer can name the worker it wants (`RequestTerms.worker`), with an optional fallback after which any worker may claim, in price order. The named worker claims without the draw, if it serves the model and is within the fee cap and its capacity. The worker handles these on its own:
+
+- **It declines when it cannot serve.** While it is at capacity, or when it can never serve a request (its price is above the cap, or the request excludes its capabilities), it turns down a request that named it (`declineSession`). The consumer is re-routed at once: a request without a fallback closes, one with a fallback opens to every worker. Set `SORTITION_DECLINE_WHEN_FULL=false` to keep such requests waiting instead.
+- **It gives back claims nobody adopts.** A claim the consumer has not adopted (`provideSessionKey`) holds one of the worker's capacity slots on chain. After `SORTITION_ADOPT_TIMEOUT_BLOCKS` (default 30) the worker releases it (`releaseClaim`), so unused or spam requests cannot block it.
+- It skips requests that named another worker and nobody else.
 
 Full details and the systemd setup: [docs/install.md](docs/install.md#serve-from-an-api-key-instead-of-a-gpu).
 
@@ -69,6 +78,8 @@ Full details and the systemd setup: [docs/install.md](docs/install.md#serve-from
 | `INFERENCE_API_KEY` | Your key, sent as a bearer token. Leave it empty for a local server that needs none |
 | `INFERENCE_API_MODELS` | `name=route;name2=route2`, a route being `provider-model[@provider[:quantization]]`. Names not listed are sent unchanged and unpinned |
 | `WORKER_PRICES` | `name=wei;name2=wei2`. Your per-job price per model; `0` returns a model to its on-chain fee; unlisted models are left as they are on chain |
+| `SORTITION_ADOPT_TIMEOUT_BLOCKS` | Blocks a claim may wait for the consumer to adopt it before the worker releases it. Default `30`; `0` never releases |
+| `SORTITION_DECLINE_WHEN_FULL` | `true` (default) declines requests that named this worker while it is full or cannot serve them |
 | `MODEL_OPTIONS` | Per-model `num_predict`, `temperature`, `think`. Reasoning models need room to think, e.g. `gpt-oss:20b:num_predict=4096,think=low` |
 
 Every request uses temperature 0 and a fixed seed. `OLLAMA_TIMEOUT` and `OLLAMA_NUM_PREDICT` (sent as `max_tokens`) apply to API workers too, and on OpenRouter `OLLAMA_THINK=false` (the default) turns reasoning off. The Redis heartbeat checks that the API answers (its model list) instead of a local Ollama; that does not prove the key, which `preflight` does.

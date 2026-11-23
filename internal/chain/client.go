@@ -642,6 +642,10 @@ type RequestTerms struct {
 	ModelID  [32]byte
 	Excluded *big.Int // capability bits a claimer must not declare
 	MaxFee   *big.Int // per-job fee cap; zero = the model's fee
+	// Worker is the worker the request named (zero = any). Others may claim
+	// only after FallbackBlocks (never when it is zero).
+	Worker         common.Address
+	FallbackBlocks uint64
 }
 
 // GetRequestTerms reads a request's model and terms. It fails on a
@@ -660,7 +664,42 @@ func (c *ChainClient) GetRequestTerms(ctx context.Context, reqID uint64) (Reques
 	if err != nil {
 		return RequestTerms{}, fmt.Errorf("getRequestTerms %d: %w", reqID, err)
 	}
-	return RequestTerms{ModelID: r.ModelId, Excluded: t.ExcludedCaps, MaxFee: t.MaxFee}, nil
+	return RequestTerms{
+		ModelID: r.ModelId, Excluded: t.ExcludedCaps, MaxFee: t.MaxFee,
+		Worker: t.Worker, FallbackBlocks: t.FallbackBlocks,
+	}, nil
+}
+
+// GetChosenWorker reads the worker a request named (zero = any worker).
+func (c *ChainClient) GetChosenWorker(ctx context.Context, reqID uint64) (common.Address, error) {
+	if err := c.requireSessionManager(); err != nil {
+		return common.Address{}, err
+	}
+	out, err := c.sessionManager.GetChosenWorker(&bind.CallOpts{Context: ctx}, new(big.Int).SetUint64(reqID))
+	if err != nil {
+		return common.Address{}, fmt.Errorf("getChosenWorker %d: %w", reqID, err)
+	}
+	return out.Worker, nil
+}
+
+// DeclineSession turns down an open request that named this worker.
+func (c *ChainClient) DeclineSession(ctx context.Context, reqID uint64) error {
+	if err := c.requireSessionManager(); err != nil {
+		return err
+	}
+	return c.submitPreparedTx(ctx, "DeclineSession", nil, func(opts *bind.TransactOpts) (*types.Transaction, error) {
+		return c.sessionManager.DeclineSession(opts, new(big.Int).SetUint64(reqID))
+	})
+}
+
+// ReleaseClaim gives back a claim of this worker that was never adopted.
+func (c *ChainClient) ReleaseClaim(ctx context.Context, reqID uint64) error {
+	if err := c.requireSessionManager(); err != nil {
+		return err
+	}
+	return c.submitPreparedTx(ctx, "ReleaseClaim", nil, func(opts *bind.TransactOpts) (*types.Transaction, error) {
+		return c.sessionManager.ReleaseClaim(opts, new(big.Int).SetUint64(reqID))
+	})
 }
 
 // EligibleNow returns whether `worker` currently clears the sortition threshold for the request.
