@@ -29,6 +29,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"os"
 	"slices"
 	"strings"
@@ -89,6 +90,8 @@ func main() {
 		runAddModels()
 	case "deregister":
 		runDeregister()
+	case "top-up":
+		runTopUp()
 	case "drain":
 		runDrain()
 	case "undrain":
@@ -175,6 +178,8 @@ Commands:
   drain       Mark worker ineligible for new sessions (selection-only)
   undrain     Reverse drain — restore worker eligibility
   deregister  Deregister worker and withdraw stake
+  top-up      Add stake. By default tops up to the on-chain minimum, which
+              makes a worker that a slash took below it eligible again.
   status      Check on-chain registration status
   preflight   Read-only go-live checks: RPC, registration, stake vs on-chain
               minimum, models, gateway, Ollama, beacon. Exit 1 on any failure.
@@ -215,6 +220,9 @@ init flags (each answers a prompt, for unattended runs):
   --generate                Create a new worker key if none exists
   --import-key-file <file>  Import the hex private key held in <file>
   --yes                     Stake and register without asking
+
+top-up flags:
+  --amount <LCAI>       Add this much instead of the shortfall to the minimum
 
 release flags:
   --reconcile-only      Run reconciler only; do not execute a release cycle
@@ -377,6 +385,34 @@ func runDeregister() {
 	if err := h.Deregister(ctx); err != nil {
 		logger.Error("deregistration failed", "error", err)
 		os.Exit(1)
+	}
+}
+
+func runTopUp() {
+	fs := flag.NewFlagSet("top-up", flag.ExitOnError)
+	amountFlag := fs.String("amount", "", "LCAI to add (default: the shortfall to the on-chain minimum)")
+	parseFlags(fs, os.Args[2:])
+	var amount *big.Int
+	if *amountFlag != "" {
+		v, err := cli.ParseLCAI(*amountFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "--amount: %v\n", err)
+			quitProcess(2)
+		}
+		amount = v
+	}
+
+	cfg, logger := loadAndValidateCfg()
+	signingKey, workerAddr := loadSigningKey(cfg, logger)
+	chainClient := dialChain(cfg, signingKey, logger)
+	defer chainClient.Close()
+
+	h := &cli.Handler{WorkerAddr: workerAddr, Out: os.Stdout, Logger: logger}
+	ctx, cancel := context.WithTimeout(context.Background(), txTimeout)
+	defer cancel()
+	if err := h.TopUp(ctx, chainClient, amount); err != nil {
+		logger.Error("top-up failed", "error", err)
+		quitProcess(1)
 	}
 }
 
