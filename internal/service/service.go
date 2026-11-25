@@ -1167,8 +1167,12 @@ func (s *Service) runSortitionMode(ctx context.Context, _ context.CancelFunc) er
 	if s.gwClient != nil {
 		go s.gatewayHeartbeatLoop(ctx)
 	}
+	// The response stream outlives the shutdown signal until the jobs it
+	// carries have drained.
+	egressCtx, stopEgress := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopEgress()
 	if s.streamPub != nil {
-		go s.streamPub.Run(ctx)
+		go s.streamPub.Run(egressCtx)
 	}
 
 	// Both chain watchers run in background goroutines; Start blocks until
@@ -1183,6 +1187,20 @@ func (s *Service) runSortitionMode(ctx context.Context, _ context.CancelFunc) er
 	// while in-flight jobs continue to completion. External profile drains
 	// via the gateway; internal profile writes directly to Redis.
 	s.markDrainOnShutdown(s.gwClient != nil)
+
+	// The watchers stopped with ctx, so nothing new starts; let the jobs
+	// already running finish, up to SHUTDOWN_TIMEOUT. The container's stop
+	// grace period must be longer, or the runtime kills the process first.
+	if running := s.jobWatcher.InFlight(); running > 0 {
+		s.logger.Info("waiting for in-flight jobs to finish", "jobs", running, "timeout", s.cfg.ShutdownTimeout)
+	}
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
+	cancelled := s.jobWatcher.Drain(drainCtx)
+	drainCancel()
+	if cancelled > 0 {
+		s.logger.Warn("shutdown timeout reached, cancelled in-flight jobs", "jobs", cancelled)
+	}
+	stopEgress()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
 	defer shutdownCancel()
