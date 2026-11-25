@@ -411,8 +411,7 @@ func runTopUp() {
 	defer chainClient.Close()
 
 	h := &cli.Handler{WorkerAddr: workerAddr, Out: os.Stdout, Logger: logger}
-	ctx, cancel := context.WithTimeout(context.Background(), txTimeout)
-	defer cancel()
+	ctx := context.Background() // TopUp times the reads and the tx separately, around the prompt
 	in := bufio.NewReader(os.Stdin)
 	confirm := func(q string) bool {
 		if *yes {

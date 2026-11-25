@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 )
@@ -19,6 +20,7 @@ type fakeStake struct {
 	stake, min *big.Int
 	sent       []*big.Int
 	sendErr    error
+	txLeft     time.Duration // time left on the tx context when TopUpStake ran (-1: no deadline)
 }
 
 func (f *fakeStake) IsWorkerRegistered(context.Context, common.Address) (bool, error) {
@@ -31,7 +33,11 @@ func (f *fakeStake) IsWorkerSuspended(context.Context, common.Address) (bool, er
 	return f.suspended, nil
 }
 func (f *fakeStake) GetMinWorkerStake(context.Context) (*big.Int, error) { return f.min, nil }
-func (f *fakeStake) TopUpStake(_ context.Context, amount *big.Int) error {
+func (f *fakeStake) TopUpStake(ctx context.Context, amount *big.Int) error {
+	f.txLeft = -1
+	if d, ok := ctx.Deadline(); ok {
+		f.txLeft = time.Until(d)
+	}
 	if f.sendErr != nil {
 		return f.sendErr
 	}
@@ -122,6 +128,23 @@ func TestTopUp_ExplicitAmountNeedsConfirmation(t *testing.T) {
 	}
 	if err := topUpHandler(&out).TopUp(context.Background(), f, lcaiWei(100), nil); err == nil || len(f.sent) != 0 {
 		t.Fatalf("no way to ask: err %v sent %v, want refusal", err, f.sent)
+	}
+}
+
+// Time spent at the prompt must not come out of the transaction's budget: a
+// receipt wait cut short reports failure for a stake that landed, and a
+// rerun stakes twice.
+func TestTopUp_PromptTimeDoesNotEatTheTxBudget(t *testing.T) {
+	defer func(d time.Duration) { topUpStepTimeout = d }(topUpStepTimeout)
+	topUpStepTimeout = 300 * time.Millisecond
+	f := &fakeStake{registered: true, stake: lcaiWei(5000), min: lcaiWei(5000)}
+	var out bytes.Buffer
+	slowYes := func(string) bool { time.Sleep(200 * time.Millisecond); return true }
+	if err := topUpHandler(&out).TopUp(context.Background(), f, lcaiWei(100), slowYes); err != nil {
+		t.Fatal(err)
+	}
+	if f.txLeft <= 200*time.Millisecond {
+		t.Fatalf("tx context had %v left after the prompt, want a fresh bounded budget", f.txLeft)
 	}
 }
 

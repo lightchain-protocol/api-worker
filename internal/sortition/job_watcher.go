@@ -399,7 +399,8 @@ func (w *JobWatcher) serve(base context.Context, payload pipeline.JobPayload) {
 }
 
 // Drain waits for the jobs already running to finish, until ctx is done; then
-// it cancels the ones left and waits up to stopGrace for them to return. From
+// it cancels the ones left and waits a short grace for them to return, all by
+// ctx's deadline. From
 // the moment it is called no new job starts, even from a pass still under
 // way. It reports how many jobs were cancelled.
 func (w *JobWatcher) Drain(ctx context.Context) int {
@@ -411,16 +412,26 @@ func (w *JobWatcher) Drain(ctx context.Context) int {
 		w.jobs.Wait()
 		close(done)
 	}()
+	// The grace for cancelled jobs comes out of ctx's own time (at most half
+	// of it), so Drain returns by ctx's deadline and the caller's teardown
+	// keeps its share.
+	grace, wait := w.stopGrace, ctx
+	if d, ok := ctx.Deadline(); ok {
+		grace = max(0, min(grace, time.Until(d)/2))
+		var cancel context.CancelFunc
+		wait, cancel = context.WithDeadline(ctx, d.Add(-grace))
+		defer cancel()
+	}
 	select {
 	case <-done:
 		return 0
-	case <-ctx.Done():
+	case <-wait.Done():
 	}
 	left := int(w.launched.Load())
 	w.stopJobs()
 	select {
 	case <-done:
-	case <-time.After(w.stopGrace):
+	case <-time.After(grace):
 		w.log.Warn("jobs did not stop after cancellation, exiting anyway", "jobs", w.launched.Load())
 	}
 	return left

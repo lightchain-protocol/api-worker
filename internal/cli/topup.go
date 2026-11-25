@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 )
@@ -29,22 +30,24 @@ type StakeClient interface {
 // otherwise lock up the whole sum until deregistration. A nil confirm (no
 // terminal) refuses it. The shortfall needs no confirmation.
 func (h *Handler) TopUp(ctx context.Context, c StakeClient, amount *big.Int, confirm func(question string) bool) error {
-	registered, err := c.IsWorkerRegistered(ctx, h.WorkerAddr)
+	readCtx, cancelRead := context.WithTimeout(ctx, topUpStepTimeout)
+	defer cancelRead()
+	registered, err := c.IsWorkerRegistered(readCtx, h.WorkerAddr)
 	if err != nil {
 		return fmt.Errorf("check registration: %w", err)
 	}
 	if !registered {
 		return fmt.Errorf("worker %s is not registered: use register, not top-up", h.WorkerAddr.Hex())
 	}
-	stake, err := c.GetWorkerStake(ctx, h.WorkerAddr)
+	stake, err := c.GetWorkerStake(readCtx, h.WorkerAddr)
 	if err != nil {
 		return fmt.Errorf("read stake: %w", err)
 	}
-	minStake, err := c.GetMinWorkerStake(ctx)
+	minStake, err := c.GetMinWorkerStake(readCtx)
 	if err != nil {
 		return fmt.Errorf("read minimum stake: %w", err)
 	}
-	suspended, err := c.IsWorkerSuspended(ctx, h.WorkerAddr)
+	suspended, err := c.IsWorkerSuspended(readCtx, h.WorkerAddr)
 	if err != nil {
 		return fmt.Errorf("check suspension: %w", err)
 	}
@@ -70,11 +73,14 @@ func (h *Handler) TopUp(ctx context.Context, c StakeClient, amount *big.Int, con
 		return fmt.Errorf("top-up amount must be positive")
 	}
 
+	// The transaction's budget starts now, not before the prompt.
+	txCtx, cancelTx := context.WithTimeout(ctx, topUpStepTimeout)
+	defer cancelTx()
 	fmt.Fprintf(h.Out, "Adding %s...\n", lcai(amount))
-	if err := c.TopUpStake(ctx, amount); err != nil {
+	if err := c.TopUpStake(txCtx, amount); err != nil {
 		return fmt.Errorf("topUpStake: %w", err)
 	}
-	after, err := c.GetWorkerStake(ctx, h.WorkerAddr)
+	after, err := c.GetWorkerStake(txCtx, h.WorkerAddr)
 	if err != nil {
 		return fmt.Errorf("top-up sent but re-reading the stake failed: %w", err)
 	}
@@ -89,6 +95,10 @@ func (h *Handler) TopUp(ctx context.Context, c StakeClient, amount *big.Int, con
 	}
 	return nil
 }
+
+// topUpStepTimeout bounds the reads before the confirmation and, separately,
+// the transaction after it.
+var topUpStepTimeout = 120 * time.Second
 
 // ParseLCAI parses a decimal LCAI amount ("250", "0.5") into wei. At most 18
 // decimal places; no sign, exponent or thousands separators.

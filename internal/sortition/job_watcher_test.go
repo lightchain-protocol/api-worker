@@ -748,3 +748,21 @@ func TestJobWatcher_DrainGivesUpOnAJobThatIgnoresCancel(t *testing.T) {
 		t.Fatal("Drain hung on a job that ignores cancellation")
 	}
 }
+
+// TestJobWatcher_DrainEndsByItsDeadline: the grace for cancelled jobs comes
+// out of the drain's own time, not after it, so the teardown keeps its share.
+func TestJobWatcher_DrainEndsByItsDeadline(t *testing.T) {
+	var counter atomic.Int32
+	sink := &stubbornSink{release: make(chan struct{})}
+	defer close(sink.release)
+	jw, _ := asyncJW(t, sixJobs(1, false), sink, &counter, 4)
+	jw.stopGrace = 150 * time.Millisecond
+
+	require.NoError(t, jw.RunOnce(context.Background()))
+	require.Eventually(t, func() bool { return sink.started.Load() == 1 }, 2*time.Second, time.Millisecond)
+	deadline := time.Now().Add(200 * time.Millisecond)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	require.Equal(t, 1, jw.Drain(ctx))
+	require.Less(t, time.Since(deadline), 60*time.Millisecond, "Drain ran past its deadline")
+}
