@@ -681,6 +681,33 @@ func (c *ChainClient) GetRequestTerms(ctx context.Context, reqID uint64) (Reques
 	}, nil
 }
 
+// AtCapacity reports whether the SessionManager counts worker as full: its
+// jobs in flight plus the claims it holds that were not adopted yet, against
+// AIConfig's maxConcurrentJobs. A full worker cannot claim, so a request that
+// named it waits on it until its fallback.
+func (c *ChainClient) AtCapacity(ctx context.Context, worker common.Address) (bool, error) {
+	if err := c.requireJobRegistry(); err != nil {
+		return false, err
+	}
+	if err := c.requireSessionManager(); err != nil {
+		return false, err
+	}
+	opts := &bind.CallOpts{Context: ctx}
+	inFlight, err := c.jobRegistry.GetWorkerInFlightJobs(opts, worker)
+	if err != nil {
+		return false, fmt.Errorf("getWorkerInFlightJobs: %w", err)
+	}
+	claims, err := c.sessionManager.GetPendingClaims(opts, worker)
+	if err != nil {
+		return false, fmt.Errorf("getPendingClaims: %w", err)
+	}
+	limit, err := c.aiConfig.GetMaxConcurrentJobs(opts)
+	if err != nil {
+		return false, fmt.Errorf("getMaxConcurrentJobs: %w", err)
+	}
+	return new(big.Int).Add(inFlight, claims).Cmp(limit) >= 0, nil
+}
+
 // GetChosenWorker reads the worker a request named (zero = any worker).
 func (c *ChainClient) GetChosenWorker(ctx context.Context, reqID uint64) (common.Address, error) {
 	if err := c.requireSessionManager(); err != nil {

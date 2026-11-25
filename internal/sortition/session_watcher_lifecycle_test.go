@@ -3,6 +3,7 @@ package sortition
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,17 @@ type lifecycleClient struct {
 	declined    []uint64
 	released    []uint64
 	declineErr  error
+	// fullOnChain is what AtCapacity answers: in-flight jobs plus unadopted
+	// claims at the chain's limit, whatever the local job counter says.
+	fullOnChain   bool
+	capacityReads int
+	releaseErr    error
+	releaseTries  int
+}
+
+func (m *lifecycleClient) AtCapacity(_ context.Context, _ common.Address) (bool, error) {
+	m.capacityReads++
+	return m.fullOnChain, nil
 }
 
 func (m *lifecycleClient) GetChosenWorker(_ context.Context, reqID uint64) (common.Address, error) {
@@ -43,6 +55,10 @@ func (m *lifecycleClient) DeclineSession(_ context.Context, reqID uint64) error 
 }
 
 func (m *lifecycleClient) ReleaseClaim(_ context.Context, reqID uint64) error {
+	m.releaseTries++
+	if m.releaseErr != nil {
+		return m.releaseErr
+	}
 	m.released = append(m.released, reqID)
 	// The claim is closed on chain.
 	m.requestInfos[reqID] = chain.RequestInfo{Status: 3, Expiry: farFuture, Worker: me}
@@ -260,4 +276,100 @@ func TestSessionWatcher_WithoutLifecycleClient_Unchanged(t *testing.T) {
 	counter.Store(0)
 	require.NoError(t, sw.RunOnce(context.Background()))
 	require.Equal(t, []uint64{1}, mc.claimed)
+}
+
+// Full on chain (unadopted claims hold slots) but not locally: a request that
+// named this worker is still declined, and a plain one waits as before. The
+// chain's capacity is read at most once per pass.
+func TestSessionWatcher_FullOnChain_DeclinesRequestsThatNamedIt(t *testing.T) {
+	t.Parallel()
+	var counter atomic.Int32 // locally free
+	mc := newLifecycleClient(1, 2, 3)
+	mc.eligible[1], mc.eligible[2], mc.eligible[3] = false, false, false // eligibleNow is false while full
+	mc.chosenBy[1], mc.chosenBy[2] = me, me
+	mc.fullOnChain = true
+	sw := newLifecycleSW(t, mc, &counter, 30, true)
+
+	require.NoError(t, sw.RunOnce(context.Background()))
+	require.ElementsMatch(t, []uint64{1, 2}, mc.declined)
+	require.Contains(t, sw.pending, uint64(3))
+	require.Equal(t, 1, mc.capacityReads)
+}
+
+// A claim whose call failed (a receipt wait that timed out) may still have
+// landed: it is tracked like any other, and released if it did land.
+func TestSessionWatcher_ReleasesClaimWhoseCallFailed(t *testing.T) {
+	t.Parallel()
+	var counter atomic.Int32
+	mc := newLifecycleClient(1)
+	mc.claimErr = errors.New("receipt wait timed out")
+	sw := newLifecycleSW(t, mc, &counter, 30, true)
+	require.NoError(t, sw.RunOnce(context.Background()))
+
+	mc.requestInfos[1] = chain.RequestInfo{Status: 1, Expiry: farFuture, Worker: me}
+	mc.head = chain.HeadInfo{Number: 130}
+	require.NoError(t, sw.RunOnce(context.Background()))
+	require.Equal(t, []uint64{1}, mc.released)
+}
+
+// A restarted worker finds the claims it made before the restart among the
+// requests it looks back over, and releases them once they time out.
+func TestSessionWatcher_ReleasesClaimsMadeBeforeARestart(t *testing.T) {
+	t.Parallel()
+	var counter atomic.Int32
+	mc := newLifecycleClient(1, 2)
+	mc.requestInfos[1] = chain.RequestInfo{Status: 1, Expiry: farFuture, Worker: me}    // ours, not adopted
+	mc.requestInfos[2] = chain.RequestInfo{Status: 1, Expiry: farFuture, Worker: other} // someone else's
+	sw := newLifecycleSW(t, mc, &counter, 30, true)
+	require.NoError(t, sw.RunOnce(context.Background()))
+	require.Empty(t, mc.released, "the timeout runs from when the claim is found")
+
+	mc.head = chain.HeadInfo{Number: 130}
+	require.NoError(t, sw.RunOnce(context.Background()))
+	require.Equal(t, []uint64{1}, mc.released)
+}
+
+// A release that keeps failing (a SessionManager without releaseClaim, or a
+// claim another party freed) is given up after a few passes instead of being
+// retried forever.
+func TestSessionWatcher_GivesUpAReleaseThatKeepsFailing(t *testing.T) {
+	t.Parallel()
+	var counter atomic.Int32
+	mc := newLifecycleClient(1)
+	mc.releaseErr = errors.New("execution reverted")
+	sw := newLifecycleSW(t, mc, &counter, 30, true)
+	require.NoError(t, sw.RunOnce(context.Background()))
+	mc.requestInfos[1] = chain.RequestInfo{Status: 1, Expiry: farFuture, Worker: me}
+
+	for head := uint64(130); head < 140; head++ {
+		mc.head = chain.HeadInfo{Number: head}
+		require.NoError(t, sw.RunOnce(context.Background()))
+	}
+	require.Equal(t, releaseMaxAttempts, mc.releaseTries)
+	require.Empty(t, sw.claims)
+}
+
+func TestSessionWatcher_KeepsRetryingAReleaseThatFailsTransiently(t *testing.T) {
+	t.Parallel()
+	for name, failure := range map[string]error{
+		"rpc down":        errors.New("suggest gas price: dial tcp: connection refused"),
+		"contract paused": fmt.Errorf("ReleaseClaim transaction reverted (status 0, tx 0x01): %w", chain.ErrContractPaused),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var counter atomic.Int32
+			mc := newLifecycleClient(1)
+			mc.releaseErr = failure
+			sw := newLifecycleSW(t, mc, &counter, 30, true)
+			require.NoError(t, sw.RunOnce(context.Background()))
+			mc.requestInfos[1] = chain.RequestInfo{Status: 1, Expiry: farFuture, Worker: me}
+
+			for head := uint64(130); head < 140; head++ {
+				mc.head = chain.HeadInfo{Number: head}
+				require.NoError(t, sw.RunOnce(context.Background()))
+			}
+			require.Greater(t, mc.releaseTries, releaseMaxAttempts)
+			require.Contains(t, sw.claims, uint64(1))
+		})
+	}
 }
