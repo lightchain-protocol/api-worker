@@ -106,14 +106,22 @@ type JobWatcher struct {
 	launched atomic.Int32
 	// jobs tracks the serve goroutines, so a shutdown can wait for them.
 	jobs sync.WaitGroup
+	// startMu orders a job's start against Drain: once draining is set, a
+	// pass still under way starts nothing, so no job begins after Drain has
+	// stopped waiting for jobs.
+	startMu  sync.Mutex
+	draining bool
 	// jobCtx is what jobs run under. It is not the watcher's own context:
 	// a shutdown signal stops new work by cancelling that one, while a job
 	// already running keeps going until Drain gives up on it and calls
 	// stopJobs. Cancelling a job mid-inference throws the work away and
 	// leaves it acknowledged on chain until its deadline, when the
 	// requester's claimTimeout slashes this worker.
-	jobCtx    context.Context
-	stopJobs  context.CancelFunc
+	jobCtx   context.Context
+	stopJobs context.CancelFunc
+	// stopGrace bounds how long Drain waits for jobs to stop once it has
+	// cancelled them.
+	stopGrace time.Duration
 	interval  time.Duration
 	log       *slog.Logger
 	syncServe bool
@@ -138,6 +146,7 @@ func NewJobWatcher(o JobWatcherOpts) *JobWatcher {
 	return &JobWatcher{
 		jobCtx:            jobCtx,
 		stopJobs:          stopJobs,
+		stopGrace:         5 * time.Second,
 		c:                 o.Client,
 		keys:              o.KeyChecker,
 		sink:              o.Sink,
@@ -346,9 +355,16 @@ func (w *JobWatcher) RunOnce(ctx context.Context) error {
 			// jobs itself once it has decoded the prompt, and only for a job
 			// that is not self-contained.
 
+			w.startMu.Lock()
+			if w.draining {
+				w.startMu.Unlock()
+				// Shutting down: leave the job behind the cursor for the next process.
+				return w.stopAndRetry(ev, lo)
+			}
 			w.served[ev.JobID] = ev.BlockNumber
 			w.launched.Add(1)
 			w.jobs.Add(1)
+			w.startMu.Unlock()
 			// The job keeps ctx's values but not its cancellation (see jobCtx).
 			base := context.WithoutCancel(ctx)
 			if w.syncServe {
@@ -383,23 +399,41 @@ func (w *JobWatcher) serve(base context.Context, payload pipeline.JobPayload) {
 }
 
 // Drain waits for the jobs already running to finish, until ctx is done; then
-// it cancels the ones left and waits for them to return. Call it after the
-// context passed to Start is cancelled, so no new job starts meanwhile. It
-// reports how many jobs were cancelled.
+// it cancels the ones left and waits a short grace for them to return, all by
+// ctx's deadline. From
+// the moment it is called no new job starts, even from a pass still under
+// way. It reports how many jobs were cancelled.
 func (w *JobWatcher) Drain(ctx context.Context) int {
+	w.startMu.Lock()
+	w.draining = true
+	w.startMu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		w.jobs.Wait()
 		close(done)
 	}()
+	// The grace for cancelled jobs comes out of ctx's own time (at most half
+	// of it), so Drain returns by ctx's deadline and the caller's teardown
+	// keeps its share.
+	grace, wait := w.stopGrace, ctx
+	if d, ok := ctx.Deadline(); ok {
+		grace = max(0, min(grace, time.Until(d)/2))
+		var cancel context.CancelFunc
+		wait, cancel = context.WithDeadline(ctx, d.Add(-grace))
+		defer cancel()
+	}
 	select {
 	case <-done:
 		return 0
-	case <-ctx.Done():
+	case <-wait.Done():
 	}
 	left := int(w.launched.Load())
 	w.stopJobs()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(grace):
+		w.log.Warn("jobs did not stop after cancellation, exiting anyway", "jobs", w.launched.Load())
+	}
 	return left
 }
 

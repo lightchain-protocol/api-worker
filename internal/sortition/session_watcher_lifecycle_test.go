@@ -373,3 +373,16 @@ func TestSessionWatcher_KeepsRetryingAReleaseThatFailsTransiently(t *testing.T) 
 		})
 	}
 }
+
+// A pass that is still running when the shutdown signal arrives claims
+// nothing: the process is about to exit and could not serve the session.
+func TestSessionWatcher_NoClaimAfterShutdownSignal(t *testing.T) {
+	t.Parallel()
+	var counter atomic.Int32
+	mc := newLifecycleClient(1)
+	sw := newLifecycleSW(t, mc, &counter, 30, true)
+	ctx, signal := context.WithCancel(context.Background())
+	signal()
+	_ = sw.RunOnce(ctx)
+	require.Empty(t, mc.claimed)
+}

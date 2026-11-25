@@ -223,6 +223,8 @@ init flags (each answers a prompt, for unattended runs):
 
 top-up flags:
   --amount <LCAI>       Add this much instead of the shortfall to the minimum
+                        (asks first)
+  --yes                 Stake an explicit --amount without asking
 
 release flags:
   --reconcile-only      Run reconciler only; do not execute a release cycle
@@ -391,6 +393,7 @@ func runDeregister() {
 func runTopUp() {
 	fs := flag.NewFlagSet("top-up", flag.ExitOnError)
 	amountFlag := fs.String("amount", "", "LCAI to add (default: the shortfall to the on-chain minimum)")
+	yes := fs.Bool("yes", false, "stake an explicit --amount without asking")
 	parseFlags(fs, os.Args[2:])
 	var amount *big.Int
 	if *amountFlag != "" {
@@ -408,9 +411,18 @@ func runTopUp() {
 	defer chainClient.Close()
 
 	h := &cli.Handler{WorkerAddr: workerAddr, Out: os.Stdout, Logger: logger}
-	ctx, cancel := context.WithTimeout(context.Background(), txTimeout)
-	defer cancel()
-	if err := h.TopUp(ctx, chainClient, amount); err != nil {
+	ctx := context.Background() // TopUp times the reads and the tx separately, around the prompt
+	in := bufio.NewReader(os.Stdin)
+	confirm := func(q string) bool {
+		if *yes {
+			return true
+		}
+		fmt.Fprint(os.Stdout, q)
+		line, _ := in.ReadString('\n')
+		a := strings.ToLower(strings.TrimSpace(line))
+		return a == "y" || a == "yes"
+	}
+	if err := h.TopUp(ctx, chainClient, amount, confirm); err != nil {
 		logger.Error("top-up failed", "error", err)
 		quitProcess(1)
 	}

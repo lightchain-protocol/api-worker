@@ -372,6 +372,9 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 		}
 
 		if ok {
+			if ctx.Err() != nil {
+				return nil // shutting down: a claim now could not be served
+			}
 			if err := w.c.ClaimSession(ctx, reqID); err != nil {
 				// Losing a claim race (AlreadyClaimed) or a transient tx error
 				// is not fatal to the pass — log at debug and move on.
