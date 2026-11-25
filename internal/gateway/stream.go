@@ -89,13 +89,22 @@ func (p *StreamPublisher) dial(ctx context.Context) (*websocket.Conn, error) {
 	return conn, err
 }
 
-// pump writes queued frames until the connection breaks or ctx ends.
-func (p *StreamPublisher) pump(ctx context.Context, conn *websocket.Conn) {
-	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "closing") }()
+// streamFlushTimeout bounds how long a stop spends sending the frames still
+// queued.
+const streamFlushTimeout = 3 * time.Second
 
-	// Reader goroutine: services pings and detects server close.
-	readCtx, readCancel := context.WithCancel(ctx)
+// pump writes queued frames until the connection breaks or ctx ends. When ctx
+// ends it first sends what is still queued (the frames of jobs that finished
+// just before a shutdown), for up to streamFlushTimeout.
+func (p *StreamPublisher) pump(ctx context.Context, conn *websocket.Conn) {
+	// Reader goroutine: services pings and detects server close. It does not
+	// read under ctx: cancelling a read closes the socket at once, dropping
+	// what the gateway has not read yet. So a stop flushes the queue and then
+	// closes with the handshake (deferred last, it runs first), which waits
+	// for the gateway to read everything; the reader then ends on its own.
+	readCtx, readCancel := context.WithCancel(context.Background())
 	defer readCancel()
+	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "closing") }()
 	go func() {
 		defer readCancel()
 		for {
@@ -109,24 +118,52 @@ func (p *StreamPublisher) pump(ctx context.Context, conn *websocket.Conn) {
 		select {
 		case <-readCtx.Done():
 			return
+		case <-ctx.Done():
+			p.flush(conn)
+			return
 		case msg := <-p.frames:
-			data, err := json.Marshal(msg)
-			if err != nil {
-				p.logger.Warn("stream frame marshal failed", "jobID", msg.JobID, "error", err)
-				continue
-			}
-			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err = conn.Write(writeCtx, websocket.MessageText, data)
-			cancel()
-			if err != nil {
-				// The dequeued frame is lost (bounded damage: best-effort
-				// plane; a lost complete frame is recovered by consumers via
-				// the on-chain blob). Reconnect handles the rest.
-				p.logger.Warn("stream write failed, reconnecting", "jobID", msg.JobID, "type", msg.Type, "error", err)
+			if !p.write(conn, msg, time.Now().Add(10*time.Second)) {
 				return
 			}
 		}
 	}
+}
+
+// flush sends the frames still queued, until the queue is empty or
+// streamFlushTimeout has passed.
+func (p *StreamPublisher) flush(conn *websocket.Conn) {
+	deadline := time.Now().Add(streamFlushTimeout)
+	for {
+		select {
+		case msg := <-p.frames:
+			if !p.write(conn, msg, deadline) {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+// write sends one frame by deadline and reports whether the socket is still
+// usable.
+func (p *StreamPublisher) write(conn *websocket.Conn, msg pkgtypes.PubSubMessage, deadline time.Time) bool {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		p.logger.Warn("stream frame marshal failed", "jobID", msg.JobID, "error", err)
+		return true
+	}
+	writeCtx, cancel := context.WithDeadline(context.Background(), deadline)
+	err = conn.Write(writeCtx, websocket.MessageText, data)
+	cancel()
+	if err != nil {
+		// The dequeued frame is lost (bounded damage: best-effort plane; a
+		// lost complete frame is recovered by consumers via the on-chain
+		// blob). Reconnect handles the rest.
+		p.logger.Warn("stream write failed", "jobID", msg.JobID, "type", msg.Type, "error", err)
+		return false
+	}
+	return true
 }
 
 // enqueue adds a frame non-blocking; returns false when the buffer is full.

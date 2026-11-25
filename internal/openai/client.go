@@ -132,8 +132,18 @@ func (c *Client) OpenRouter() bool {
 // takes its "reasoning" object; an OpenAI-compatible server that does not
 // know a field may reject the request for it.
 func isOpenRouter(baseURL string) bool {
+	h := host(baseURL)
+	return h == "openrouter.ai" || strings.HasSuffix(h, ".openrouter.ai")
+}
+
+// host is baseURL's host name in lower case (host names are
+// case-insensitive), or "" when baseURL does not parse.
+func host(baseURL string) string {
 	u, err := url.Parse(baseURL)
-	return err == nil && (u.Hostname() == "openrouter.ai" || strings.HasSuffix(u.Hostname(), ".openrouter.ai"))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
 }
 
 // isZAI reports whether baseURL is Z.ai's API (api.z.ai, or open.bigmodel.cn
@@ -141,11 +151,7 @@ func isOpenRouter(baseURL string) bool {
 // {"thinking":{"type":"disabled"}} to stop; any other server may reject a
 // field it does not know, so it is sent nowhere else.
 func isZAI(baseURL string) bool {
-	u, err := url.Parse(baseURL)
-	if err != nil {
-		return false
-	}
-	h := u.Hostname()
+	h := host(baseURL)
 	return h == "api.z.ai" || h == "open.bigmodel.cn"
 }
 

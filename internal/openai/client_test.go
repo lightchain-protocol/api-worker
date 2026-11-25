@@ -459,3 +459,30 @@ func TestVerifyModels_UntaggedMatchesLatest(t *testing.T) {
 	err = client.VerifyModels(context.Background(), []string{"llama3-8b:q4"})
 	require.Error(t, err, "a tagged name must match exactly")
 }
+
+// The provider switches match the URL's host only, in any letter case: a
+// lookalike host or the name in a path or query never turns them on.
+func TestProviderHostMatching(t *testing.T) {
+	t.Parallel()
+	for url, want := range map[string]bool{
+		"https://api.z.ai/api/paas/v4":         true,
+		"https://API.Z.AI/api/paas/v4":         true,
+		"https://open.bigmodel.cn/api/paas/v4": true,
+		"https://api.z.ai.evil.com/v4":         false,
+		"https://evil.com/api.z.ai/v4":         false,
+		"https://evil.com/v4?host=api.z.ai":    false,
+		"https://z.ai/api/paas/v4":             false,
+		"not a url":                            false,
+	} {
+		assert.Equal(t, want, isZAI(url), url)
+	}
+	for url, want := range map[string]bool{
+		"https://openrouter.ai/api/v1":      true,
+		"https://OpenRouter.AI/api/v1":      true,
+		"https://eu.openrouter.ai/api/v1":   true,
+		"https://openrouter.ai.evil.com/v1": false,
+		"https://evilopenrouter.ai/v1":      false,
+	} {
+		assert.Equal(t, want, isOpenRouter(url), url)
+	}
+}

@@ -1171,8 +1171,14 @@ func (s *Service) runSortitionMode(ctx context.Context, stopSignals context.Canc
 	// carries have drained.
 	egressCtx, stopEgress := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopEgress()
+	egressDone := make(chan struct{})
 	if s.streamPub != nil {
-		go s.streamPub.Run(egressCtx)
+		go func() {
+			defer close(egressDone)
+			s.streamPub.Run(egressCtx)
+		}()
+	} else {
+		close(egressDone)
 	}
 
 	// Both chain watchers run in background goroutines; Start blocks until
@@ -1207,6 +1213,13 @@ func (s *Service) runSortitionMode(ctx context.Context, stopSignals context.Canc
 
 	shutdownCtx, shutdownCancel := context.WithDeadline(context.Background(), teardownBy)
 	defer shutdownCancel()
+	// Let the stream send the frames still queued (jobs that just finished)
+	// before the process exits.
+	select {
+	case <-egressDone:
+	case <-shutdownCtx.Done():
+		s.logger.Warn("response stream did not finish flushing before the shutdown deadline")
+	}
 	return s.shutdown(shutdownCtx)
 }
 
@@ -1420,7 +1433,9 @@ func (s *Service) shutdown(ctx context.Context) error {
 		}
 	}
 
-	s.chainClient.Close()
+	if s.chainClient != nil {
+		s.chainClient.Close()
+	}
 	if s.coordinator != nil {
 		s.coordinator.Close()
 	}
