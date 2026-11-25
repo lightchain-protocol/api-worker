@@ -19,9 +19,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/lightchain/pkg/inferenceapi"
 
 	"github.com/lightchain/worker/internal/ollama"
 )
@@ -44,23 +47,89 @@ const (
 type Client struct {
 	baseURL    string
 	apiKey     string
-	models     map[string]string
+	models     map[string]inferenceapi.Route
+	openRouter bool
 	httpClient *http.Client
 	opts       ollama.ClientOptions
+	// params holds what each route's endpoints accept (OpenRouter only;
+	// nil elsewhere, which sends every option). Shared by WithOverrides
+	// copies.
+	params *inferenceapi.ParamsCache
 }
 
 // NewClient creates a client for baseURL (for example
-// https://openrouter.ai/api/v1). models maps a SUPPORTED_MODELS name to the
-// provider's model id; a name with no entry is sent as-is. apiKey may be
+// https://openrouter.ai/api/v1). models maps a SUPPORTED_MODELS name to its
+// route; a name with no entry is sent as-is and unpinned. apiKey may be
 // empty for a local server that needs none.
-func NewClient(baseURL, apiKey string, models map[string]string, timeout time.Duration, opts ollama.ClientOptions) *Client {
-	return &Client{
-		baseURL:    strings.TrimRight(baseURL, "/"),
+func NewClient(baseURL, apiKey string, models map[string]inferenceapi.Route, timeout time.Duration, opts ollama.ClientOptions) *Client {
+	baseURL = strings.TrimRight(baseURL, "/")
+	c := &Client{
+		baseURL:    baseURL,
 		apiKey:     apiKey,
 		models:     models,
+		openRouter: isOpenRouter(baseURL),
 		httpClient: &http.Client{Timeout: timeout},
 		opts:       opts,
 	}
+	if c.openRouter {
+		c.params = inferenceapi.NewParamsCache(c.httpClient, baseURL, apiKey)
+	}
+	return c
+}
+
+// AsOpenRouter returns a copy that treats its endpoint as OpenRouter: route
+// pins and the reasoning object apply, and provider parameters are looked up
+// there. For an OpenRouter proxy or mirror under another host, and tests.
+func (c *Client) AsOpenRouter() *Client {
+	next := *c
+	next.openRouter = true
+	next.params = inferenceapi.NewParamsCache(c.httpClient, c.baseURL, c.apiKey)
+	return &next
+}
+
+// paramsFor returns what model's route accepts, nil when not known (not
+// OpenRouter, or the lookup failed and is retried on the next request).
+func (c *Client) paramsFor(ctx context.Context, model string) inferenceapi.Params {
+	if c.params == nil {
+		return nil
+	}
+	p, _ := c.params.Get(ctx, c.Route(model))
+	return p
+}
+
+// DroppedOptions lists the configured options model's provider does not
+// accept, which every request leaves out; the disputer's re-run leaves them
+// out too. An error means the lookup failed: requests then send everything.
+func (c *Client) DroppedOptions(ctx context.Context, model string) ([]string, error) {
+	if c.params == nil {
+		return nil, nil
+	}
+	p, err := c.params.Get(ctx, c.Route(model))
+	if err != nil {
+		return nil, err
+	}
+	var dropped []string
+	if c.opts.ThinkLevel != "" && !p.Accepts("reasoning_effort") {
+		dropped = append(dropped, "think="+c.opts.ThinkLevel+" (reasoning_effort)")
+	}
+	if c.opts.ThinkLevel == "" && c.opts.Think != nil && !*c.opts.Think && !p.Accepts("reasoning") {
+		dropped = append(dropped, "OLLAMA_THINK=false (reasoning)")
+	}
+	return dropped, nil
+}
+
+// OpenRouter reports whether the client talks to OpenRouter, where a route's
+// provider pin applies.
+func (c *Client) OpenRouter() bool {
+	return c.openRouter
+}
+
+// isOpenRouter reports whether baseURL is OpenRouter, the one endpoint that
+// takes its "reasoning" object; an OpenAI-compatible server that does not
+// know a field may reject the request for it.
+func isOpenRouter(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	return err == nil && (u.Hostname() == "openrouter.ai" || strings.HasSuffix(u.Hostname(), ".openrouter.ai"))
 }
 
 // WithOverrides returns a shallow copy whose per-request knobs are replaced,
@@ -78,12 +147,17 @@ func (c *Client) Options() ollama.ClientOptions {
 	return c.opts
 }
 
+// Route returns the route a job for name is sent on.
+func (c *Client) Route(name string) inferenceapi.Route {
+	if r, ok := c.models[name]; ok {
+		return r
+	}
+	return inferenceapi.Route{Model: name}
+}
+
 // ProviderModel returns the provider model id a job for name is sent to.
 func (c *Client) ProviderModel(name string) string {
-	if id, ok := c.models[name]; ok {
-		return id
-	}
-	return name
+	return c.Route(name).Model
 }
 
 type contentPart struct {
@@ -116,16 +190,24 @@ type responseFormat struct {
 	JSONSchema *jsonSchema `json:"json_schema,omitempty"`
 }
 
+// reasoning is OpenRouter's reasoning object, sent only to turn reasoning
+// off: the worker never transmits it, so it is paid for and discarded.
+type reasoning struct {
+	Enabled bool `json:"enabled"`
+}
+
 type chatRequest struct {
-	Model           string          `json:"model"`
-	Messages        []message       `json:"messages"`
-	Stream          bool            `json:"stream"`
-	StreamOptions   *streamOptions  `json:"stream_options,omitempty"`
-	Temperature     float64         `json:"temperature"`
-	Seed            int             `json:"seed"`
-	MaxTokens       int             `json:"max_tokens,omitempty"`
-	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
-	ResponseFormat  *responseFormat `json:"response_format,omitempty"`
+	Model           string                            `json:"model"`
+	Messages        []message                         `json:"messages"`
+	Stream          bool                              `json:"stream"`
+	StreamOptions   *streamOptions                    `json:"stream_options,omitempty"`
+	Temperature     float64                           `json:"temperature"`
+	Seed            int                               `json:"seed"`
+	MaxTokens       int                               `json:"max_tokens,omitempty"`
+	ReasoningEffort string                            `json:"reasoning_effort,omitempty"`
+	Reasoning       *reasoning                        `json:"reasoning,omitempty"`
+	ResponseFormat  *responseFormat                   `json:"response_format,omitempty"`
+	Provider        *inferenceapi.ProviderPreferences `json:"provider,omitempty"`
 }
 
 // delta is both a streamed choice delta and a batch choice message. The
@@ -175,7 +257,7 @@ func (c *Client) Generate(ctx context.Context, model, prompt string) (string, er
 
 // Chat sends a multi-turn conversation and returns the assistant's answer.
 func (c *Client) Chat(ctx context.Context, model string, messages []ollama.ChatMessage) (string, error) {
-	resp, err := c.post(ctx, c.request(model, messages, false))
+	resp, err := c.post(ctx, c.request(ctx, model, messages, false))
 	if err != nil {
 		return "", err
 	}
@@ -209,7 +291,7 @@ func (c *Client) GenerateStream(ctx context.Context, model, prompt string, image
 // only to OnThinking, because the answer is what completeJob commits to.
 func (c *Client) ChatStream(ctx context.Context, model string, messages []ollama.ChatMessage, h ollama.StreamHandlers) (string, ollama.StreamStats, error) {
 	start := time.Now()
-	resp, err := c.post(ctx, c.request(model, messages, true))
+	resp, err := c.post(ctx, c.request(ctx, model, messages, true))
 	if err != nil {
 		return "", ollama.StreamStats{}, err
 	}
@@ -300,9 +382,11 @@ func (c *Client) ChatStream(ctx context.Context, model string, messages []ollama
 	return full.String(), stats, nil
 }
 
-func (c *Client) request(model string, messages []ollama.ChatMessage, stream bool) chatRequest {
+func (c *Client) request(ctx context.Context, model string, messages []ollama.ChatMessage, stream bool) chatRequest {
+	route := c.Route(model)
+	params := c.paramsFor(ctx, model)
 	req := chatRequest{
-		Model:    c.ProviderModel(model),
+		Model:    route.Model,
 		Messages: make([]message, 0, len(messages)),
 		Stream:   stream,
 		Seed:     deterministicSeed,
@@ -311,6 +395,22 @@ func (c *Client) request(model string, messages []ollama.ChatMessage, stream boo
 		MaxTokens:       max(c.opts.NumPredict, 0),
 		ReasoningEffort: c.opts.ThinkLevel,
 		ResponseFormat:  responseFormatFor(c.opts.Format),
+		// A pinned route is served by the one provider and quantization the
+		// disputer re-runs it on, never a fallback with other weights.
+		Provider: route.Preferences(),
+	}
+	// Ollama's think=false. ThinkLevel takes precedence, as it does there.
+	if c.openRouter && c.opts.ThinkLevel == "" && c.opts.Think != nil && !*c.opts.Think {
+		req.Reasoning = &reasoning{Enabled: false}
+	}
+	// A pinned route requires its provider to take every parameter sent, so
+	// one it does not list would fail the request; the disputer drops the
+	// same ones (inferenceapi.Params).
+	if !params.Accepts("reasoning") {
+		req.Reasoning = nil
+	}
+	if !params.Accepts("reasoning_effort") {
+		req.ReasoningEffort = ""
 	}
 	if c.opts.Temperature != nil {
 		req.Temperature = *c.opts.Temperature
@@ -454,6 +554,18 @@ func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
+// isServed reports whether served lists id. An untagged id also matches
+// id:latest: Ollama lists every model with its tag but serves the bare name
+// as :latest, so a route "llama3-8b" works although only
+// "llama3-8b:latest" is listed.
+func isServed(served []string, id string) bool {
+	if slices.Contains(served, id) {
+		return true
+	}
+	base := id[strings.LastIndex(id, "/")+1:]
+	return !strings.Contains(base, ":") && slices.Contains(served, id+":latest")
+}
+
 // VerifyModels checks that the endpoint serves the provider model behind
 // every name in models.
 func (c *Client) VerifyModels(ctx context.Context, models []string) error {
@@ -463,7 +575,7 @@ func (c *Client) VerifyModels(ctx context.Context, models []string) error {
 	}
 	var missing []string
 	for _, name := range models {
-		if id := c.ProviderModel(name); !slices.Contains(served, id) {
+		if id := c.ProviderModel(name); !isServed(served, id) {
 			missing = append(missing, fmt.Sprintf("%s (as %s)", name, id))
 		}
 	}

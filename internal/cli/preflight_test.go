@@ -124,6 +124,9 @@ func sidecarServer(t *testing.T, ollamaModels ...string) *httptest.Server {
 	mux.HandleFunc("GET /eth/v1/node/version", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"data":{"version":"Prysm/test"}}`))
 	})
+	mux.HandleFunc("GET /eth/v1/config/deposit_contract", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"chain_id":"8200","address":"0x4242424242424242424242424242424242424242"}}`))
+	})
 	mux.HandleFunc("GET /api/auth/challenge", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"message":"m","expiresAt":"2030-01-01T00:00:00Z"}`))
 	})
@@ -534,4 +537,51 @@ func TestPreflight_BeaconMalformedBody(t *testing.T) {
 	require.False(t, ok)
 	assert.Contains(t, buf.String(), "[FAIL] beacon")
 	assert.NotContains(t, buf.String(), "returned 200")
+}
+
+// beaconServer answers the version probe and reports chainID (empty: no
+// deposit_contract endpoint).
+func beaconServer(t *testing.T, chainID string) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /eth/v1/node/version", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"version":"Prysm/test"}}`))
+	})
+	if chainID != "" {
+		mux.HandleFunc("GET /eth/v1/config/deposit_contract", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"data":{"chain_id":%q}}`, chainID)
+		})
+	}
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func TestPreflight_BeaconChain(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ chainID, want string }{
+		"same chain":    {"8200", "[PASS] beacon     Prysm/test, chain 8200"},
+		"another chain": {"48221", "serves chain 48221, not CHAIN_ID=8200: wrong BEACON_API_URL?"},
+		"no endpoint":   {"", "[WARN] beacon     Prysm/test, chain not checked: deposit_contract returned 404"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, buf := newPreflight(t, greenChain(time.Now(), nil), nil, nil)
+			h.BeaconURL = beaconServer(t, tc.chainID)
+			ok := h.Run(context.Background())
+			assert.Contains(t, buf.String(), tc.want)
+			if name == "another chain" {
+				assert.False(t, ok, "a beacon for another network must fail preflight")
+			}
+		})
+	}
+}
+
+func TestPreflight_BeaconSkippedInRedisBlobMode(t *testing.T) {
+	t.Parallel()
+	h, buf := newPreflight(t, greenChain(time.Now(), nil), nil, nil)
+	h.BeaconURL = beaconServer(t, "48221") // would fail if probed
+	h.BlobMode = "redis"
+	h.Run(context.Background())
+	assert.Contains(t, buf.String(), "[SKIP] beacon     BLOB_MODE=redis: blobs go through Redis, no beacon is used")
 }

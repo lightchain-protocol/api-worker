@@ -2,9 +2,12 @@ package config
 
 import (
 	"fmt"
+	"math/big"
 	"net/url"
 	"os"
 	"strings"
+
+	"github.com/lightchain/pkg/inferenceapi"
 )
 
 // Inference backends selectable with INFERENCE_BACKEND.
@@ -26,10 +29,24 @@ type InferenceAPI struct {
 	// Key is sent as a bearer token. Empty is allowed for a local server
 	// (vLLM, llama.cpp) that takes none; preflight reports a 401 otherwise.
 	Key string
-	// Models maps a SUPPORTED_MODELS name to the provider's model id. A name
-	// with no entry is sent unchanged, which suits a server that already
-	// serves the on-chain names.
-	Models map[string]string
+	// Models maps a SUPPORTED_MODELS name to the route it is served on: the
+	// provider's model id and, on OpenRouter, the provider and quantization
+	// pinned for it. A name with no entry is sent unchanged and unpinned,
+	// which suits a server that already serves the on-chain names.
+	Models map[string]inferenceapi.Route
+}
+
+// Unpinned returns the SUPPORTED_MODELS names whose route lets the endpoint
+// pick the provider. On a router such as OpenRouter that means a job may be
+// served by different weights than the disputer re-runs it on.
+func (a InferenceAPI) Unpinned(supported []string) []string {
+	var out []string
+	for _, name := range supported {
+		if !a.Models[name].Pinned() {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // loadInferenceBackend reads INFERENCE_BACKEND and, for the openai backend,
@@ -57,11 +74,47 @@ func loadInferenceBackend(supported []string, errs *[]string) (string, Inference
 	return backend, api
 }
 
-// parseInferenceAPIModels parses "name=provider-id;name2=provider-id2".
-// Entries are split on ";" and then at the first "=", because model names
-// carry colons (gpt-oss:20b) and provider ids carry slashes and colons
-// (qwen/qwen3-8b:free) but neither carries "=" or ";".
-func parseInferenceAPIModels(raw string, supported []string, errs *[]string) map[string]string {
+// parseInferenceAPIModels parses "name=route;name2=route2", where a route is
+// provider-model[@provider[:quantization]] (inferenceapi.ParseRoutes). Every
+// name must be in SUPPORTED_MODELS.
+func parseInferenceAPIModels(raw string, supported []string, errs *[]string) map[string]inferenceapi.Route {
+	routes, err := inferenceapi.ParseRoutes(raw)
+	if err != nil {
+		for _, line := range strings.Split(err.Error(), "\n") {
+			*errs = append(*errs, "INFERENCE_API_MODELS: "+line)
+		}
+	}
+	if len(routes) == 0 {
+		return nil
+	}
+	known := make(map[string]struct{}, len(supported))
+	for _, m := range supported {
+		known[m] = struct{}{}
+	}
+	for name := range routes {
+		if len(known) > 0 && !isKnown(known, name) {
+			*errs = append(*errs, fmt.Sprintf("INFERENCE_API_MODELS: model %q is not in SUPPORTED_MODELS", name))
+			delete(routes, name)
+		}
+	}
+	return routes
+}
+
+func isKnown(known map[string]struct{}, name string) bool {
+	_, ok := known[name]
+	return ok
+}
+
+// maxWorkerPrice is the highest price SessionManager.setWorkerPrice accepts
+// (type(uint96).max): a delegated job's fee is recorded as a uint96.
+var maxWorkerPrice = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 96), big.NewInt(1))
+
+// parseWorkerPrices parses WORKER_PRICES, "name=wei;name2=wei2": the per-job
+// price this worker asks for a SUPPORTED_MODELS model, in wei. A model with
+// no entry is priced at the model's governance fee. Prices are integers in
+// wei, as SessionManager.setWorkerPrice takes them, at most 2^96-1; 0 clears
+// a price.
+func parseWorkerPrices(raw string, supported []string, errs *[]string) map[string]*big.Int {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil
@@ -70,29 +123,27 @@ func parseInferenceAPIModels(raw string, supported []string, errs *[]string) map
 	for _, m := range supported {
 		known[m] = struct{}{}
 	}
-	out := make(map[string]string)
+	out := make(map[string]*big.Int)
 	for _, entry := range strings.Split(raw, ";") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
 		}
-		name, id, found := strings.Cut(entry, "=")
-		name, id = strings.TrimSpace(name), strings.TrimSpace(id)
+		name, wei, found := strings.Cut(entry, "=")
+		name, wei = strings.TrimSpace(name), strings.TrimSpace(wei)
+		price, ok := new(big.Int).SetString(wei, 10)
 		switch {
-		case !found || name == "" || id == "":
-			*errs = append(*errs, fmt.Sprintf("INFERENCE_API_MODELS: malformed entry %q (want name=provider-model)", entry))
-		case len(known) > 0 && !isKnown(known, name):
-			*errs = append(*errs, fmt.Sprintf("INFERENCE_API_MODELS: model %q is not in SUPPORTED_MODELS", name))
-		case out[name] != "":
-			*errs = append(*errs, fmt.Sprintf("INFERENCE_API_MODELS: duplicate entry for model %q", name))
+		case !found || name == "" || !ok || price.Sign() < 0:
+			*errs = append(*errs, fmt.Sprintf("WORKER_PRICES: malformed entry %q (want name=wei)", entry))
+		case price.Cmp(maxWorkerPrice) > 0:
+			*errs = append(*errs, fmt.Sprintf("WORKER_PRICES: %s: price %s wei is above the on-chain maximum %s (2^96-1)", name, price, maxWorkerPrice))
+		case !isKnown(known, name):
+			*errs = append(*errs, fmt.Sprintf("WORKER_PRICES: model %q is not in SUPPORTED_MODELS", name))
+		case out[name] != nil:
+			*errs = append(*errs, fmt.Sprintf("WORKER_PRICES: duplicate entry for model %q", name))
 		default:
-			out[name] = id
+			out[name] = price
 		}
 	}
 	return out
-}
-
-func isKnown(known map[string]struct{}, name string) bool {
-	_, ok := known[name]
-	return ok
 }

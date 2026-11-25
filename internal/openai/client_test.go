@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightchain/pkg/inferenceapi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -24,7 +25,12 @@ func newTestClient(t *testing.T, handler http.HandlerFunc, opts ollama.ClientOpt
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	return NewClient(srv.URL+"/v1/", testKey, map[string]string{"gpt-oss:20b": "openai/gpt-oss-20b"}, 5*time.Second, opts)
+	return NewClient(srv.URL+"/v1/", testKey, testRoutes, 5*time.Second, opts)
+}
+
+var testRoutes = map[string]inferenceapi.Route{
+	"gpt-oss:20b":  {Model: "openai/gpt-oss-20b"},
+	"gpt-oss:120b": {Model: "openai/gpt-oss-120b", Provider: "deepinfra", Quantization: "fp4"},
 }
 
 func decodeRequest(t *testing.T, r *http.Request) map[string]any {
@@ -66,6 +72,141 @@ func TestChat_SendsMappedModelKeyAndDeterministicOptions(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "hello", got)
+}
+
+func TestChat_UnpinnedRouteSendsNoProviderObject(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		body := decodeRequest(t, r)
+		assert.NotContains(t, body, "provider")
+		assert.NotContains(t, body, "reasoning", "only OpenRouter takes the reasoning object")
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}, ollama.ClientOptions{Think: ollama.ThinkSetting(false)})
+
+	_, err := client.Generate(context.Background(), "gpt-oss:20b", "hi")
+	require.NoError(t, err)
+}
+
+func TestChat_PinnedRouteSendsProviderObject(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		body := decodeRequest(t, r)
+		assert.Equal(t, "openai/gpt-oss-120b", body["model"])
+		assert.Equal(t, map[string]any{
+			"order":              []any{"deepinfra"},
+			"allow_fallbacks":    false,
+			"quantizations":      []any{"fp4"},
+			"require_parameters": true,
+			"data_collection":    "deny",
+		}, body["provider"])
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}, ollama.ClientOptions{})
+
+	_, err := client.Generate(context.Background(), "gpt-oss:120b", "hi")
+	require.NoError(t, err)
+}
+
+func TestRequest_ThinkFalseTurnsReasoningOffOnOpenRouter(t *testing.T) {
+	t.Parallel()
+	off := ollama.ClientOptions{Think: ollama.ThinkSetting(false)}
+	or := NewClient("https://openrouter.ai/api/v1", "", testRoutes, time.Second, off)
+	or.params = nil // no endpoints lookup: every option is sent
+	ctx := context.Background()
+	assert.Equal(t, &reasoning{Enabled: false}, or.request(ctx, "gpt-oss:20b", nil, false).Reasoning)
+
+	// a think level is sent instead, as Ollama does
+	level := or.WithOverrides(func(o *ollama.ClientOptions) { o.ThinkLevel = "low" })
+	assert.Nil(t, level.request(ctx, "gpt-oss:20b", nil, false).Reasoning)
+
+	on := NewClient("https://openrouter.ai/api/v1", "", testRoutes, time.Second, ollama.ClientOptions{Think: ollama.ThinkSetting(true)})
+	on.params = nil
+	assert.Nil(t, on.request(ctx, "gpt-oss:20b", nil, false).Reasoning)
+}
+
+// endpointsServer serves OpenRouter's endpoints listing: the pinned provider
+// of qwen3-vl takes no reasoning, gemma's takes no reasoning_effort, and
+// gpt-oss's take both. Chat completions answer "ok".
+func endpointsServer(t *testing.T, completions func(body map[string]any)) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models/qwen/qwen3-vl-8b-instruct/endpoints":
+			_, _ = fmt.Fprint(w, `{"data":{"endpoints":[{"tag":"parasail/bf16","quantization":"bf16","supported_parameters":["max_tokens","seed","temperature"]}]}}`)
+		case "/models/google/gemma-4-26b-a4b-it/endpoints":
+			_, _ = fmt.Fprint(w, `{"data":{"endpoints":[{"tag":"coreweave/bf16","quantization":"bf16","supported_parameters":["max_tokens","seed","reasoning"]}]}}`)
+		case "/models/openai/gpt-oss-20b/endpoints":
+			_, _ = fmt.Fprint(w, `{"data":{"endpoints":[{"tag":"coreweave/fp4","quantization":"fp4","supported_parameters":["max_tokens","seed","reasoning","reasoning_effort"]}]}}`)
+		case "/chat/completions":
+			completions(decodeRequest(t, r))
+			_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+var pinnedRoutes = map[string]inferenceapi.Route{
+	"qwen3-vl:8b": {Model: "qwen/qwen3-vl-8b-instruct", Provider: "parasail", Quantization: "bf16"},
+	"gemma4:26b":  {Model: "google/gemma-4-26b-a4b-it", Provider: "coreweave", Quantization: "bf16"},
+	"gpt-oss:20b": {Model: "openai/gpt-oss-20b", Provider: "coreweave", Quantization: "fp4"},
+}
+
+// openRouterAt is a client that behaves as on OpenRouter against srv.
+func openRouterAt(srv *httptest.Server, opts ollama.ClientOptions) *Client {
+	c := NewClient(srv.URL, "", pinnedRoutes, time.Second, opts)
+	c.openRouter = true
+	c.params = inferenceapi.NewParamsCache(srv.Client(), srv.URL, "")
+	return c
+}
+
+func TestRequest_LeavesOutWhatThePinnedProviderDoesNotTake(t *testing.T) {
+	t.Parallel()
+	var bodies []map[string]any
+	srv := endpointsServer(t, func(b map[string]any) { bodies = append(bodies, b) })
+	ctx := context.Background()
+
+	off := openRouterAt(srv, ollama.ClientOptions{Think: ollama.ThinkSetting(false)})
+	for _, m := range []string{"qwen3-vl:8b", "gemma4:26b", "gpt-oss:20b"} {
+		_, err := off.Generate(ctx, m, "hi")
+		require.NoError(t, err, m)
+	}
+	low := off.WithOverrides(func(o *ollama.ClientOptions) { o.ThinkLevel = "low" })
+	for _, m := range []string{"gemma4:26b", "gpt-oss:20b"} {
+		_, err := low.Generate(ctx, m, "hi")
+		require.NoError(t, err, m)
+	}
+
+	require.Len(t, bodies, 5)
+	assert.NotContains(t, bodies[0], "reasoning", "qwen3-vl's provider takes no reasoning")
+	assert.Equal(t, map[string]any{"enabled": false}, bodies[1]["reasoning"])
+	assert.Equal(t, map[string]any{"enabled": false}, bodies[2]["reasoning"])
+	assert.NotContains(t, bodies[3], "reasoning_effort", "gemma's provider takes no reasoning_effort")
+	assert.Equal(t, "low", bodies[4]["reasoning_effort"])
+
+	dropped, err := off.DroppedOptions(ctx, "qwen3-vl:8b")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"OLLAMA_THINK=false (reasoning)"}, dropped)
+	dropped, err = low.DroppedOptions(ctx, "gemma4:26b")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"think=low (reasoning_effort)"}, dropped)
+	dropped, err = low.DroppedOptions(ctx, "gpt-oss:20b")
+	require.NoError(t, err)
+	assert.Empty(t, dropped)
+}
+
+func TestRequest_FailedLookupSendsEverything(t *testing.T) {
+	t.Parallel()
+	var body map[string]any
+	srv := endpointsServer(t, func(b map[string]any) { body = b })
+	c := openRouterAt(srv, ollama.ClientOptions{Think: ollama.ThinkSetting(false)})
+	c.models = map[string]inferenceapi.Route{"x": {Model: "unknown/model", Provider: "p"}} // 404 on lookup
+	_, err := c.Generate(context.Background(), "x", "hi")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"enabled": false}, body["reasoning"])
+	_, err = c.DroppedOptions(context.Background(), "x")
+	require.Error(t, err)
 }
 
 func TestChat_UnmappedModelIsSentAsIs(t *testing.T) {
@@ -260,4 +401,19 @@ func TestVerifyModels(t *testing.T) {
 	err := client.VerifyModels(context.Background(), []string{"gpt-oss:20b", "llama3.2:3b"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "llama3.2:3b (as llama3.2:3b)")
+}
+
+func TestVerifyModels_UntaggedMatchesLatest(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		// Ollama's /v1/models lists every model with its tag.
+		_, _ = fmt.Fprint(w, `{"data":[{"id":"llama3-8b:latest"},{"id":"qwen3:8b"},{"id":"org/model:latest"}]}`)
+	}, ollama.ClientOptions{})
+
+	require.NoError(t, client.VerifyModels(context.Background(), []string{"llama3-8b", "llama3-8b:latest", "qwen3:8b", "org/model"}),
+		"an untagged name is served as :latest")
+	err := client.VerifyModels(context.Background(), []string{"qwen3"})
+	require.Error(t, err, "only :latest stands in for no tag")
+	err = client.VerifyModels(context.Background(), []string{"llama3-8b:q4"})
+	require.Error(t, err, "a tagged name must match exactly")
 }

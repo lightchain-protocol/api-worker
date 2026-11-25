@@ -230,6 +230,23 @@ type ClientOptions struct {
 	Format any
 }
 
+// Override applies a MODEL_OPTIONS entry: each knob it sets replaces o's,
+// and the zero ones (unset) leave o's in place.
+func (o *ClientOptions) Override(entry ClientOptions) {
+	if entry.NumPredict != 0 {
+		o.NumPredict = entry.NumPredict
+	}
+	if entry.NumCtx != 0 {
+		o.NumCtx = entry.NumCtx
+	}
+	if entry.Temperature != nil {
+		o.Temperature = entry.Temperature
+	}
+	if entry.ThinkLevel != "" {
+		o.ThinkLevel = entry.ThinkLevel
+	}
+}
+
 // ThinkSetting renders a ClientOptions.Think value.
 func ThinkSetting(enabled bool) *bool {
 	return &enabled

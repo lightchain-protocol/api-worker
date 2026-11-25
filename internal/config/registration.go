@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/lightchain/worker/internal/ollama"
 )
 
 // RegistrationConfig holds configuration for the operator CLI (lightchain-worker).
@@ -47,6 +49,12 @@ type RegistrationConfig struct {
 	// and watch probe the API an "openai" worker serves from instead of Ollama.
 	InferenceBackend string
 	InferenceAPI     InferenceAPI
+	// OllamaNumPredict, OllamaThink and ModelOptions are the sidecar's
+	// generation options, read for an "openai" backend only: preflight's
+	// test completion sends what a job sends.
+	OllamaNumPredict int
+	OllamaThink      bool
+	ModelOptions     map[string]ollama.ClientOptions
 
 	// DrainTTLOverride is parsed from LIGHTCHAIN_DRAIN_TTL. When > 0 it
 	// is used as the drain marker TTL, bypassing the on-chain dispute
@@ -149,6 +157,11 @@ func LoadRegistration() (*RegistrationConfig, error) {
 	}
 
 	cfg.InferenceBackend, cfg.InferenceAPI = loadInferenceBackend(cfg.SupportedModels, &errs)
+	if cfg.InferenceBackend == BackendOpenAI {
+		cfg.OllamaNumPredict = parseInt("OLLAMA_NUM_PREDICT", 1024, &errs)
+		cfg.OllamaThink = parseBool("OLLAMA_THINK", false, &errs)
+		cfg.ModelOptions = parseModelOptions(os.Getenv("MODEL_OPTIONS"), cfg.SupportedModels, &errs)
+	}
 
 	// WorkerStake — optional; nil means auto-query
 	if stakeStr := os.Getenv("WORKER_STAKE"); stakeStr != "" {
@@ -211,6 +224,28 @@ func LoadRegistration() (*RegistrationConfig, error) {
 	}
 
 	return cfg, nil
+}
+
+// LoadKeygen reads only what the keygen subcommand uses: the ECDH key path,
+// the keystore password and logging. Creating a key touches no chain, so it
+// does not require the chain config LoadRegistration does. It returns the
+// config together with any validation errors.
+func LoadKeygen() (*RegistrationConfig, []string) {
+	cfg := &RegistrationConfig{
+		WorkerKeystorePassword: os.Getenv("WORKER_KEYSTORE_PASSWORD"),
+		EncryptionKeystorePath: envOrDefault("ENCRYPTION_KEYSTORE_PATH", "data/worker-encryption.key"),
+		LogLevel:               envOrDefault("LOG_LEVEL", "info"),
+		LogFormat:              envOrDefault("LOG_FORMAT", "json"),
+	}
+
+	var errs []string
+	if cfg.WorkerKeystorePassword == "" {
+		errs = append(errs, "WORKER_KEYSTORE_PASSWORD is required")
+	}
+	if cfg.LogFormat != "json" && cfg.LogFormat != "text" {
+		errs = append(errs, fmt.Sprintf("LOG_FORMAT: must be \"json\" or \"text\", got %q", cfg.LogFormat))
+	}
+	return cfg, errs
 }
 
 // Validate checks all constraints on a loaded RegistrationConfig.

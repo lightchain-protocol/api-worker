@@ -106,8 +106,19 @@ func (h *Handler) AddModels(ctx context.Context) error {
 	// the remaining models is still the right thing to do, so failures
 	// are collected and reported together.
 	var failed []string
-	added := 0
+	added, already := 0, 0
+	supports, canCheck := h.Client.(modelSupportReader)
 	for i, modelID := range h.ModelIDs {
+		// Re-running add-models after adding one model must not report the
+		// ones already added as failures (ModelAlreadySupported). A failed
+		// read falls through to the add, which reports the real reason.
+		if canCheck {
+			if ok, err := supports.WorkerSupportsModel(ctx, h.WorkerAddr, modelID); err == nil && ok {
+				already++
+				h.Logger.Info("model already added", "model", h.ModelNames[i])
+				continue
+			}
+		}
 		if err := h.Client.AddSupportedModel(ctx, modelID); err != nil {
 			h.Logger.Error("add model failed", "model", h.ModelNames[i], "index", i, "error", err)
 			failed = append(failed, fmt.Sprintf("%q: %v", h.ModelNames[i], err))
@@ -117,13 +128,25 @@ func (h *Handler) AddModels(ctx context.Context) error {
 		h.Logger.Info("model added", "model", h.ModelNames[i])
 	}
 
-	fmt.Fprintf(h.Out, "Added %d of %d models for worker %s\n", added, len(h.ModelIDs), h.WorkerAddr.Hex())
+	note := ""
+	if already > 0 {
+		note = fmt.Sprintf(" (%d already added)", already)
+	}
+	fmt.Fprintf(h.Out, "Added %d of %d models for worker %s%s\n", added, len(h.ModelIDs), h.WorkerAddr.Hex(), note)
 	if len(failed) > 0 {
 		return fmt.Errorf("%d model(s) not added (run `lightchain-worker preflight` for the per-model reason): %s",
 			len(failed), strings.Join(failed, "; "))
 	}
 	return nil
 }
+
+// modelSupportReader is the optional part of Client that reads whether the
+// worker already added a model (the chain client implements it).
+type modelSupportReader interface {
+	WorkerSupportsModel(ctx context.Context, worker common.Address, modelID [32]byte) (bool, error)
+}
+
+var _ modelSupportReader = (*chain.ChainClient)(nil)
 
 // Deregister removes the worker from the registry and withdraws stake.
 func (h *Handler) Deregister(ctx context.Context) error {

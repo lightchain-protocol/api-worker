@@ -11,6 +11,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/lightchain/pkg/inferenceapi"
 
 	"github.com/lightchain/worker/internal/chain"
 )
@@ -177,12 +178,23 @@ const SelfContainedCapability = "self-contained"
 // SearchCapability is declared by a worker configured for web search.
 const SearchCapability = "search"
 
+// APIInferenceCapability is declared by a worker that serves jobs from a
+// hosted inference API (INFERENCE_BACKEND=openai). Its prompts leave the
+// worker for the provider, so a consumer can exclude it from a request, and
+// the disputer audits it against the hosted reference route instead of its
+// local model.
+const APIInferenceCapability = inferenceapi.Capability
+
 // DesiredCapabilities is the capability list this binary declares on chain:
-// self-contained always, search only when it is configured.
-func DesiredCapabilities(search bool) []string {
+// self-contained always, search only when it is configured, api-inference
+// when jobs are served from an inference API.
+func DesiredCapabilities(search, apiInference bool) []string {
 	caps := []string{SelfContainedCapability}
 	if search {
 		caps = append(caps, SearchCapability)
+	}
+	if apiInference {
+		caps = append(caps, APIInferenceCapability)
 	}
 	return caps
 }

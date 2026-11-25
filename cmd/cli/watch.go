@@ -25,9 +25,7 @@ import (
 func runWatch() {
 	fs := flag.NewFlagSet("watch", flag.ExitOnError)
 	workerFlag := fs.String("worker", "", "Worker address (default: the address field of WORKER_KEYSTORE_PATH)")
-	if err := fs.Parse(os.Args[2:]); err != nil {
-		quitProcess(1)
-	}
+	parseFlags(fs, os.Args[2:])
 
 	cfg, err := config.LoadRegistration()
 	if err != nil {

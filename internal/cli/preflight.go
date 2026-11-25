@@ -10,10 +10,12 @@ import (
 	"io/fs"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/lightchain/pkg/inferenceapi"
 
 	"github.com/lightchain/worker/internal/chain"
 	"github.com/lightchain/worker/internal/ollama"
@@ -103,9 +105,17 @@ type PreflightHandler struct {
 	BeaconURL string       // "" = skip
 	HTTP      *http.Client // nil = 10 s default
 
+	// BlobMode is BLOB_MODE. "redis" moves blobs through Redis, so no beacon
+	// is used and the beacon check is skipped.
+	BlobMode string
+
 	// InferenceAPI replaces the Ollama probe for an INFERENCE_BACKEND=openai
-	// worker. nil = probe Ollama.
+	// worker. nil = probe Ollama. It must carry the options jobs are sent
+	// with, and ModelOptions the worker's MODEL_OPTIONS: a pinned route
+	// requires its provider to honour every parameter in the request, so
+	// only a request shaped like a job's proves the route serves jobs.
 	InferenceAPI *openai.Client
+	ModelOptions map[string]ollama.ClientOptions
 
 	Now func() time.Time // nil = time.Now
 	Out io.Writer
@@ -411,8 +421,11 @@ func (h *PreflightHandler) checkOllama(ctx context.Context, r *report) {
 }
 
 // checkInferenceAPI confirms the API serves every model and that the key
-// works. /models is public on OpenRouter, so the key is proven with one
-// single-token completion; that costs a fraction of a cent.
+// works. /models is public on OpenRouter, so the key is proven with a
+// single-token completion per model; that costs a fraction of a cent. It runs
+// for every model because a pinned route only reaches its one provider, which
+// fails the request when it cannot serve it with every parameter (the seed
+// among them) instead of falling back to another.
 func (h *PreflightHandler) checkInferenceAPI(ctx context.Context, r *report) {
 	if err := h.InferenceAPI.VerifyModels(ctx, h.ModelNames); err != nil {
 		r.failf("api", "%v", err)
@@ -422,17 +435,79 @@ func (h *PreflightHandler) checkInferenceAPI(ctx context.Context, r *report) {
 		r.skip("api", "SUPPORTED_MODELS is empty")
 		return
 	}
-	name := h.ModelNames[0]
-	probe := h.InferenceAPI.WithOverrides(func(o *ollama.ClientOptions) { o.NumPredict = 1 })
-	// A reasoning model can spend its one token thinking; the key still worked.
-	if _, err := probe.Chat(ctx, name, []ollama.ChatMessage{{Role: "user", Content: "Say OK."}}); err != nil && !errors.Is(err, ollama.ErrEmptyGeneration) {
-		r.failf("api", "test completion for %s failed: %v", name, err)
-		return
+	for _, name := range h.ModelNames {
+		// The job's own options, capped at one token.
+		probe := h.InferenceAPI.WithOverrides(func(o *ollama.ClientOptions) {
+			o.Override(h.ModelOptions[name])
+			o.NumPredict = 1
+		})
+		// A reasoning model can spend its one token thinking; the key still worked.
+		if _, err := probe.Chat(ctx, name, []ollama.ChatMessage{{Role: "user", Content: "Say OK."}}); err != nil && !errors.Is(err, ollama.ErrEmptyGeneration) {
+			r.failf("api", "test completion for %s (%s) failed: %v", name, h.InferenceAPI.Route(name), err)
+			return
+		}
 	}
 	r.pass("api", "%d model(s) served, key accepted", len(h.ModelNames))
+	h.checkRoutePins(r)
+	h.checkRouteOptions(ctx, r)
+}
+
+// checkRouteOptions reports the configured options a model's pinned provider
+// does not take: every request, and the disputer's re-run, leaves them out,
+// so they have no effect. A route no endpoint serves fails.
+func (h *PreflightHandler) checkRouteOptions(ctx context.Context, r *report) {
+	if !h.InferenceAPI.OpenRouter() {
+		return
+	}
+	var notes []string
+	for _, name := range h.ModelNames {
+		client := h.InferenceAPI.WithOverrides(func(o *ollama.ClientOptions) { o.Override(h.ModelOptions[name]) })
+		dropped, err := client.DroppedOptions(ctx, name)
+		if errors.Is(err, inferenceapi.ErrNoEndpoint) {
+			r.failf("options", "%s (%s): no OpenRouter endpoint serves this route", name, h.InferenceAPI.Route(name))
+			return
+		}
+		if err != nil {
+			r.warn("options", "%s: provider parameters unknown (%v); jobs send every option", name, err)
+			return
+		}
+		if len(dropped) > 0 {
+			notes = append(notes, fmt.Sprintf("%s: %s", name, strings.Join(dropped, ", ")))
+		}
+	}
+	if len(notes) > 0 {
+		r.warn("options", "not taken by the pinned provider, so never sent: %s", strings.Join(notes, "; "))
+		return
+	}
+	r.pass("options", "every option is taken by its provider")
+}
+
+// checkRoutePins warns about models OpenRouter may route to any provider.
+// Providers serve a model at different quantizations on different engines,
+// so an unpinned job can come back from other weights than the disputer
+// re-runs it on, and an honest answer can then lose a dispute.
+func (h *PreflightHandler) checkRoutePins(r *report) {
+	if !h.InferenceAPI.OpenRouter() {
+		return
+	}
+	var unpinned []string
+	for _, name := range h.ModelNames {
+		if !h.InferenceAPI.Route(name).Pinned() {
+			unpinned = append(unpinned, name)
+		}
+	}
+	if len(unpinned) > 0 {
+		r.warn("pins", "%s not pinned to a provider: set INFERENCE_API_MODELS name=model@provider:quantization to the disputer's reference route", strings.Join(unpinned, ", "))
+		return
+	}
+	r.pass("pins", "every model pinned to a provider")
 }
 
 func (h *PreflightHandler) checkBeacon(ctx context.Context, r *report) {
+	if strings.EqualFold(strings.TrimSpace(h.BlobMode), "redis") {
+		r.skip("beacon", "BLOB_MODE=redis: blobs go through Redis, no beacon is used")
+		return
+	}
 	if h.BeaconURL == "" {
 		r.skip("beacon", "BEACON_API_URL not set")
 		return
@@ -456,7 +531,42 @@ func (h *PreflightHandler) checkBeacon(ctx context.Context, r *report) {
 		r.failf("beacon", "%s is not a beacon API (bad /eth/v1/node/version body: %v)", h.BeaconURL, err)
 		return
 	}
-	r.pass("beacon", "%s", v.Data.Version)
+	chainID, err := h.beaconChainID(ctx)
+	switch {
+	case err != nil:
+		r.warn("beacon", "%s, chain not checked: %v", v.Data.Version, err)
+	case chainID != h.ChainID:
+		r.failf("beacon", "%s serves chain %d, not CHAIN_ID=%d: wrong BEACON_API_URL?", h.BeaconURL, chainID, h.ChainID)
+	default:
+		r.pass("beacon", "%s, chain %d", v.Data.Version, chainID)
+	}
+}
+
+// beaconChainID reads the execution chain id the beacon node follows
+// (GET /eth/v1/config/deposit_contract). A beacon answering for another
+// network passes the version probe, and its blobs are not this chain's.
+func (h *PreflightHandler) beaconChainID(ctx context.Context) (int64, error) {
+	resp, err := httpGet(ctx, h.HTTP, strings.TrimRight(h.BeaconURL, "/")+"/eth/v1/config/deposit_contract")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("deposit_contract returned %d", resp.StatusCode)
+	}
+	var body struct {
+		Data struct {
+			ChainID string `json:"chain_id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return 0, fmt.Errorf("decode deposit_contract: %w", err)
+	}
+	id, err := strconv.ParseInt(body.Data.ChainID, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("deposit_contract chain_id %q: %w", body.Data.ChainID, err)
+	}
+	return id, nil
 }
 
 func httpGet(ctx context.Context, c *http.Client, url string) (*http.Response, error) {

@@ -294,12 +294,18 @@ func New(cfg *config.Config) (*Service, error) {
 		Think:      ollama.ThinkSetting(cfg.OllamaThink),
 	}
 	var inferenceClient pipeline.InferenceClient
+	var apiClient *openai.Client
 	if cfg.InferenceBackend == config.BackendOpenAI {
-		apiClient := openai.NewClient(cfg.InferenceAPI.URL, cfg.InferenceAPI.Key, cfg.InferenceAPI.Models, cfg.OllamaTimeout, inferenceOpts)
+		apiClient = openai.NewClient(cfg.InferenceAPI.URL, cfg.InferenceAPI.Key, cfg.InferenceAPI.Models, cfg.OllamaTimeout, inferenceOpts)
 		if err := apiClient.VerifyModels(context.Background(), cfg.SupportedModels); err != nil {
 			logger.Warn("inference API model verification failed (non-fatal)", "url", cfg.InferenceAPI.URL, "error", err)
 		}
 		logger.Info("serving jobs from an inference API", "url", cfg.InferenceAPI.URL, "models", cfg.InferenceAPI.Models)
+		if unpinned := cfg.InferenceAPI.Unpinned(cfg.SupportedModels); apiClient.OpenRouter() && len(unpinned) > 0 {
+			logger.Warn("models not pinned to a provider: OpenRouter may serve them from other weights than the disputer re-runs them on",
+				"models", unpinned, "hint", "INFERENCE_API_MODELS name=model@provider:quantization")
+		}
+		logDroppedOptions(apiClient, cfg.SupportedModels, cfg.ModelOptions, logger)
 		inferenceClient = apiClient
 	} else {
 		// keep_alive and the options object ride in every request body, so
@@ -495,6 +501,9 @@ func New(cfg *config.Config) (*Service, error) {
 	capabilities := []string{}
 	if cfg.SearchEnabled && cfg.TavilyAPIKey != "" {
 		capabilities = append(capabilities, registration.SearchCapability)
+	}
+	if cfg.InferenceBackend == config.BackendOpenAI {
+		capabilities = append(capabilities, registration.APIInferenceCapability)
 	}
 
 	// External profile: replace the direct-Redis publisher with the gateway
@@ -725,6 +734,12 @@ func New(cfg *config.Config) (*Service, error) {
 		Interval:  cfg.HeartbeatInterval,
 		OllamaURL: cfg.OllamaURL,
 	}
+	if apiClient != nil {
+		monitorCfg.Probe = cachedProbe(apiProbeInterval, func(ctx context.Context) error {
+			_, err := apiClient.ListModels(ctx)
+			return err
+		})
+	}
 
 	// Heartbeat: internal profiles advertise via Redis; the external profile
 	// heartbeats through the gateway HTTP API in runSortitionMode instead.
@@ -793,15 +808,22 @@ func New(cfg *config.Config) (*Service, error) {
 			return nil, fmt.Errorf("open sortition cursor store: %w", csErr)
 		}
 		// Best-effort capability self-declaration ("self-contained" always,
-		// "search" on the same predicate that advertises it in the heartbeat),
+		// "search" and "api-inference" on the same predicates that advertise
+		// them in the heartbeat),
 		// then one read of the final mask for the watcher's politeness skip.
 		// Every failure degrades to an empty mask — unconstrained requests
 		// stay claimable and the on-chain claimSession check remains the
 		// guarantee for constrained ones.
-		desiredCaps := registration.DesiredCapabilities(cfg.SearchEnabled && cfg.TavilyAPIKey != "")
+		desiredCaps := registration.DesiredCapabilities(
+			cfg.SearchEnabled && cfg.TavilyAPIKey != "",
+			cfg.InferenceBackend == config.BackendOpenAI,
+		)
 		capCtx, capCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		registration.NewManager(chainClient, workerAddr, nil, logger).EnsureCapabilities(capCtx, desiredCaps)
 		capCancel()
+		if len(cfg.WorkerPrices) > 0 {
+			registration.EnsurePrices(context.Background(), chainClient, workerAddr, cfg.WorkerPrices, logger)
+		}
 		// Fresh budget for the read-back: when EnsureCapabilities actually
 		// broadcast (first boot with a new predicate), WaitMined may have eaten
 		// most of capCtx — reusing it would fail the read and pin ownCaps to 0
@@ -827,6 +849,9 @@ func New(cfg *config.Config) (*Service, error) {
 			Logger:          logger,
 			OwnCapabilities: ownCaps,
 			LookbackBlocks:  cfg.SortitionSessionLookbackBlocks,
+
+			AdoptTimeoutBlocks: cfg.SortitionAdoptTimeoutBlocks,
+			DeclineWhenFull:    cfg.SortitionDeclineWhenFull,
 		})
 		jobWatcher = sortition.NewJobWatcher(sortition.JobWatcherOpts{
 			Client:            chainClient,
@@ -847,6 +872,11 @@ func New(cfg *config.Config) (*Service, error) {
 			"sessionManagerAddress", cfg.SessionManagerAddress.Hex(),
 			"stateDir", cfg.SortitionStateDir,
 		)
+	} else if len(cfg.WorkerPrices) > 0 {
+		// Prices are a SessionManager (sortition) term; a dispatcher-assigned
+		// session is charged the governance fee whatever the worker asks.
+		logger.Warn("WORKER_PRICES is set but sortition is off: prices are not declared, and jobs earn the on-chain fee",
+			"hint", "set SORTITION_ENABLED=true to claim sessions at your own price")
 	}
 
 	return &Service{
@@ -1449,4 +1479,29 @@ func Main() int {
 		return 1
 	}
 	return 0
+}
+
+// logDroppedOptions warns, once at startup, about configured options a
+// model's pinned OpenRouter provider does not take: requests leave them out
+// (as the disputer's re-run does), so they have no effect.
+// The session watcher skips requests it can never claim only when its client
+// reads request terms; keep the chain client implementing it.
+var _ sortition.TermsReader = (*chain.ChainClient)(nil)
+
+func logDroppedOptions(c *openai.Client, models []string, perModel map[string]ollama.ClientOptions, logger *slog.Logger) {
+	if !c.OpenRouter() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, name := range models {
+		client := c.WithOverrides(func(o *ollama.ClientOptions) { o.Override(perModel[name]) })
+		dropped, err := client.DroppedOptions(ctx, name)
+		switch {
+		case err != nil:
+			logger.Warn("provider parameters unknown; jobs send every option", "model", name, "error", err)
+		case len(dropped) > 0:
+			logger.Warn("options not taken by the pinned provider are left out of every request", "model", name, "options", dropped)
+		}
+	}
 }

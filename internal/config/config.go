@@ -53,6 +53,12 @@ type Config struct {
 	InferenceBackend string
 	InferenceAPI     InferenceAPI
 
+	// WorkerPrices is WORKER_PRICES: this worker's per-job price per model,
+	// in wei, declared on chain with SessionManager.setWorkerPrice. A model
+	// with no entry is priced at its governance fee. A request is only
+	// claimable when its fee cap covers the price.
+	WorkerPrices map[string]*big.Int
+
 	// Ollama
 	OllamaURL     string
 	OllamaTimeout time.Duration
@@ -325,6 +331,13 @@ type Config struct {
 	// (1800 blocks at 2 s slots, 600 at 6 s); raise it where callers open
 	// requests with longer expiries. Defaults to 2000; 0 disables.
 	SortitionSessionLookbackBlocks uint64
+	// SortitionAdoptTimeoutBlocks is how long a claim may wait for its requester
+	// to adopt it before the worker releases it (releaseClaim), freeing the
+	// on-chain capacity slot it holds. Defaults to 30; 0 disables.
+	SortitionAdoptTimeoutBlocks uint64
+	// SortitionDeclineWhenFull turns down requests that named this worker while
+	// it is at capacity or can never serve them. Defaults to true.
+	SortitionDeclineWhenFull bool
 	// SortitionSessionRetryLimit bounds how many passes the JobWatcher retries
 	// a job whose session is not Active before giving up and skipping it, so
 	// one session that never returns to Active cannot wedge the watcher and
@@ -495,6 +508,7 @@ func Load() (*Config, error) {
 	cfg.ModelOptions = parseModelOptions(os.Getenv("MODEL_OPTIONS"), cfg.SupportedModels, &errs)
 
 	cfg.InferenceBackend, cfg.InferenceAPI = loadInferenceBackend(cfg.SupportedModels, &errs)
+	cfg.WorkerPrices = parseWorkerPrices(os.Getenv("WORKER_PRICES"), cfg.SupportedModels, &errs)
 
 	// On-chain deadline guard. Defaults match pipeline's fallback reserves.
 	cfg.DeadlineGuardEnabled = parseBool("DEADLINE_GUARD_ENABLED", true, &errs)
@@ -563,6 +577,8 @@ func Load() (*Config, error) {
 	cfg.SortitionPollInterval = parseDuration("SORTITION_POLL_INTERVAL", "4s", &errs)
 	cfg.SortitionConfirmations = parseUint64("SORTITION_CONFIRMATIONS", 0, &errs)
 	cfg.SortitionSessionLookbackBlocks = parseUint64("SORTITION_SESSION_LOOKBACK_BLOCKS", 2000, &errs)
+	cfg.SortitionAdoptTimeoutBlocks = parseUint64("SORTITION_ADOPT_TIMEOUT_BLOCKS", 30, &errs)
+	cfg.SortitionDeclineWhenFull = envOrDefault("SORTITION_DECLINE_WHEN_FULL", "true") != "false"
 	cfg.SortitionSessionRetryLimit = parseInt("SORTITION_SESSION_RETRY_LIMIT", 10, &errs)
 
 	if len(errs) > 0 {

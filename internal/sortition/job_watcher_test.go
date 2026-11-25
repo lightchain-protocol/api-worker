@@ -5,10 +5,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/require"
@@ -43,8 +45,17 @@ func (m *mockServeClient) Head(_ context.Context) (chain.HeadInfo, error) {
 	return m.head, m.headErr
 }
 
-func (m *mockServeClient) FilterJobSubmitted(_ context.Context, _, _ uint64) ([]chain.JobSubmittedEvent, error) {
-	return m.jobSubmitted, m.filterErr
+func (m *mockServeClient) FilterJobSubmitted(_ context.Context, lo, hi uint64) ([]chain.JobSubmittedEvent, error) {
+	if m.filterErr != nil {
+		return nil, m.filterErr
+	}
+	var out []chain.JobSubmittedEvent
+	for _, ev := range m.jobSubmitted {
+		if ev.BlockNumber >= lo && ev.BlockNumber <= hi {
+			out = append(out, ev)
+		}
+	}
+	return out, nil
 }
 
 func (m *mockServeClient) GetJobBlobInfo(_ context.Context, jobID uint64) (common.Hash, common.Hash, uint64, uint64, error) {
@@ -433,4 +444,183 @@ func TestJobWatcher_PlainRPCError_NeverGivesUp(t *testing.T) {
 		require.NoError(t, gErr)
 		require.Equal(t, uint64(19), got, "pass %d: cursor must stay parked (no skip) past retryLimit", i)
 	}
+}
+
+// pipelineSink mimics pipeline.HandleJobPayload's accounting: the shared
+// counter moves once the job's goroutine runs, and the job holds its slot
+// until release is closed.
+type pipelineSink struct {
+	counter *atomic.Int32
+	release chan struct{}
+	mu      sync.Mutex
+	jobs    []uint64
+}
+
+func (p *pipelineSink) HandleJobPayload(_ context.Context, payload pipeline.JobPayload) error {
+	p.counter.Add(1)
+	defer p.counter.Add(-1)
+	p.mu.Lock()
+	p.jobs = append(p.jobs, payload.JobID)
+	p.mu.Unlock()
+	<-p.release
+	return nil
+}
+
+func (p *pipelineSink) started() []uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]uint64(nil), p.jobs...)
+}
+
+// asyncJW builds a JobWatcher that serves in goroutines, as in production.
+func asyncJW(t *testing.T, mc *mockServeClient, sink JobSink, counter *atomic.Int32, maxJobs int) (*JobWatcher, *CursorStore) {
+	t.Helper()
+	cs, err := NewCursorStore(t.TempDir())
+	require.NoError(t, err)
+	return NewJobWatcher(JobWatcherOpts{
+		Client: mc, KeyChecker: &mockKeyChecker{canDecrypt: true}, Sink: sink, Cursor: cs,
+		Worker: testMyWorker, JobCounter: counter, MaxConcurrent: maxJobs, ChunkSize: 5000,
+		Logger: testLogger(t),
+	}), cs
+}
+
+// sixJobs returns a client with jobs 1..n for this worker, job i at block 20+i
+// (or all at block 20 when sameBlock).
+func sixJobs(n uint64, sameBlock bool) *mockServeClient {
+	evts := make([]chain.JobSubmittedEvent, 0, n)
+	blobs := make(map[uint64]mockBlobInfo, n)
+	for i := uint64(1); i <= n; i++ {
+		block := 20 + i
+		if sameBlock {
+			block = 20
+		}
+		evts = append(evts, chain.JobSubmittedEvent{JobID: i, SessionID: 10, Worker: testMyWorker, BlockNumber: block})
+		blobs[i] = mockBlobInfo{promptHash: common.BigToHash(new(big.Int).SetUint64(i)), submitBlock: block}
+	}
+	return &mockServeClient{
+		head:          chain.HeadInfo{Number: 100},
+		jobSubmitted:  evts,
+		encWorkerKeys: map[uint64][]byte{10: []byte("encKey")},
+		blobInfos:     blobs,
+		sessionInfos: map[uint64]chain.SessionInfo{
+			10: {User: common.HexToAddress("0x5"), Worker: testMyWorker, Status: 1},
+		},
+	}
+}
+
+func waitStarted(t *testing.T, sink *pipelineSink, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(sink.started()) == n }, 2*time.Second, time.Millisecond)
+	require.Never(t, func() bool { return len(sink.started()) > n }, 50*time.Millisecond, time.Millisecond)
+}
+
+// TestJobWatcher_PassFillsCapacityExactly: one pass starts exactly
+// MaxConcurrent jobs, whether or not their goroutines have reached the
+// pipeline's counter yet, and never counts a job twice.
+func TestJobWatcher_PassFillsCapacityExactly(t *testing.T) {
+	var counter atomic.Int32
+	sink := &pipelineSink{counter: &counter, release: make(chan struct{})}
+	jw, cs := asyncJW(t, sixJobs(6, false), sink, &counter, 4)
+
+	require.NoError(t, jw.RunOnce(context.Background()))
+	waitStarted(t, sink, 4)
+	got, err := cs.Get(cursorJobSubmitted)
+	require.NoError(t, err)
+	require.Equal(t, uint64(24), got, "stopped before job 5's block")
+
+	// slots still held: a second pass starts nothing
+	require.NoError(t, jw.RunOnce(context.Background()))
+	waitStarted(t, sink, 4)
+
+	close(sink.release)
+	require.Eventually(t, func() bool { return counter.Load() == 0 && jw.launched.Load() == 0 }, 2*time.Second, time.Millisecond)
+	require.NoError(t, jw.RunOnce(context.Background()))
+	waitStarted(t, sink, 6)
+	require.ElementsMatch(t, []uint64{1, 2, 3, 4, 5, 6}, sink.started(), "each job once")
+}
+
+// TestJobWatcher_EarlierPassJobsHoldTheirSlots: jobs started by an earlier
+// pass and still running leave only the remaining slots to a later pass.
+func TestJobWatcher_EarlierPassJobsHoldTheirSlots(t *testing.T) {
+	var counter atomic.Int32
+	sink := &pipelineSink{counter: &counter, release: make(chan struct{})}
+	defer close(sink.release)
+	mc := sixJobs(6, false)
+	all := mc.jobSubmitted
+	mc.jobSubmitted = all[:3]
+	jw, _ := asyncJW(t, mc, sink, &counter, 4)
+
+	require.NoError(t, jw.RunOnce(context.Background()))
+	waitStarted(t, sink, 3)
+
+	for i := 3; i < 6; i++ {
+		all[i].BlockNumber = 150 // submitted after pass 1's cursor
+	}
+	mc.jobSubmitted = all
+	mc.head.Number = 200
+	require.NoError(t, jw.RunOnce(context.Background()))
+	waitStarted(t, sink, 4)
+}
+
+// TestJobWatcher_CapacityStopDoesNotReserveEarlierJobsInBlock: a stop in a
+// block rescans the whole block next pass, without re-serving the jobs
+// before the stop.
+func TestJobWatcher_CapacityStopDoesNotReserveEarlierJobsInBlock(t *testing.T) {
+	var counter atomic.Int32
+	sink := &pipelineSink{counter: &counter, release: make(chan struct{})}
+	jw, cs := asyncJW(t, sixJobs(2, true), sink, &counter, 1)
+
+	// Pass 1: job 1 fills the only slot, so job 2 stops the pass at block 19.
+	require.NoError(t, jw.RunOnce(context.Background()))
+	waitStarted(t, sink, 1)
+	got, err := cs.Get(cursorJobSubmitted)
+	require.NoError(t, err)
+	require.Equal(t, uint64(19), got)
+
+	// Pass 2: the slot is free again. Block 20 is rescanned; only job 2 is new.
+	close(sink.release)
+	require.Eventually(t, func() bool { return counter.Load() == 0 && jw.launched.Load() == 0 }, 2*time.Second, time.Millisecond)
+	require.NoError(t, jw.RunOnce(context.Background()))
+	waitStarted(t, sink, 2)
+	require.Equal(t, []uint64{1, 2}, sink.started())
+
+	got, err = cs.Get(cursorJobSubmitted)
+	require.NoError(t, err)
+	require.Equal(t, uint64(100), got)
+	require.Empty(t, jw.served, "entries behind the cursor are dropped")
+}
+
+// TestJobWatcher_GivenUpJobIsNotRetriedOnRescan: a job given up on in a block
+// that a later capacity stop rewinds into does not start its bounded retries
+// over and park the cursor again.
+func TestJobWatcher_GivenUpJobIsNotRetriedOnRescan(t *testing.T) {
+	var counter atomic.Int32
+	mc := sixJobs(3, true) // jobs 1, 2, 3 all at block 20
+	mc.jobSubmitted[0].SessionID = 9
+	mc.encWorkerKeyErrOverride = map[uint64]error{9: fmt.Errorf("session 9: %w", chain.ErrSessionNotActive)}
+	sink := &pipelineSink{counter: &counter, release: make(chan struct{})}
+	cs, err := NewCursorStore(t.TempDir())
+	require.NoError(t, err)
+	jw := NewJobWatcher(JobWatcherOpts{
+		Client: mc, KeyChecker: &mockKeyChecker{canDecrypt: true}, Sink: sink, Cursor: cs,
+		Worker: testMyWorker, JobCounter: &counter, MaxConcurrent: 1, ChunkSize: 5000,
+		SessionRetryLimit: 2, Logger: testLogger(t),
+	})
+
+	require.NoError(t, jw.RunOnce(context.Background())) // job 1: retry 1, parked
+	require.Empty(t, sink.started())
+	require.NoError(t, jw.RunOnce(context.Background())) // job 1 given up; job 2 fills the slot; job 3 stops
+	waitStarted(t, sink, 1)
+	got, err := cs.Get(cursorJobSubmitted)
+	require.NoError(t, err)
+	require.Equal(t, uint64(19), got)
+
+	close(sink.release)
+	require.Eventually(t, func() bool { return counter.Load() == 0 && jw.launched.Load() == 0 }, 2*time.Second, time.Millisecond)
+	require.NoError(t, jw.RunOnce(context.Background())) // rescan: job 1 skipped, job 3 served
+	waitStarted(t, sink, 2)
+	require.Equal(t, []uint64{2, 3}, sink.started())
+	got, err = cs.Get(cursorJobSubmitted)
+	require.NoError(t, err)
+	require.Equal(t, uint64(100), got)
 }
