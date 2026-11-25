@@ -3,6 +3,7 @@ package sortition
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"sync/atomic"
 	"testing"
@@ -346,4 +347,29 @@ func TestSessionWatcher_GivesUpAReleaseThatKeepsFailing(t *testing.T) {
 	}
 	require.Equal(t, releaseMaxAttempts, mc.releaseTries)
 	require.Empty(t, sw.claims)
+}
+
+func TestSessionWatcher_KeepsRetryingAReleaseThatFailsTransiently(t *testing.T) {
+	t.Parallel()
+	for name, failure := range map[string]error{
+		"rpc down":        errors.New("suggest gas price: dial tcp: connection refused"),
+		"contract paused": fmt.Errorf("ReleaseClaim transaction reverted (status 0, tx 0x01): %w", chain.ErrContractPaused),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var counter atomic.Int32
+			mc := newLifecycleClient(1)
+			mc.releaseErr = failure
+			sw := newLifecycleSW(t, mc, &counter, 30, true)
+			require.NoError(t, sw.RunOnce(context.Background()))
+			mc.requestInfos[1] = chain.RequestInfo{Status: 1, Expiry: farFuture, Worker: me}
+
+			for head := uint64(130); head < 140; head++ {
+				mc.head = chain.HeadInfo{Number: head}
+				require.NoError(t, sw.RunOnce(context.Background()))
+			}
+			require.Greater(t, mc.releaseTries, releaseMaxAttempts)
+			require.Contains(t, sw.claims, uint64(1))
+		})
+	}
 }

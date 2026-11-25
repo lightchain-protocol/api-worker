@@ -2,9 +2,11 @@ package sortition
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -19,10 +21,18 @@ const cursorSessionRequested = "session_requested"
 // watcher gives it up (a pruned-history RPC would otherwise fail it forever).
 const reseedMaxAttempts = 10
 
-// releaseMaxAttempts bounds how many passes retry a releaseClaim that keeps
-// failing before the watcher forgets the claim (a SessionManager without
-// releaseClaim would otherwise be asked forever).
+// releaseMaxAttempts bounds how many reverted releaseClaim calls the watcher
+// makes before it forgets the claim (a SessionManager without releaseClaim
+// would otherwise be asked forever). Other failures (RPC, gas, a paused
+// contract) never count: giving up on them would hold the slot for good.
 const releaseMaxAttempts = 3
+
+// refusedByContract reports whether err is the contract itself reverting,
+// as opposed to a transient failure worth retrying. A pause also reverts but
+// lifts, so it is retried.
+func refusedByContract(err error) bool {
+	return strings.Contains(err.Error(), "reverted") && !errors.Is(err, chain.ErrContractPaused)
+}
 
 // ClaimClient is the narrow chain interface the SessionWatcher needs.
 // Head returns chain.HeadInfo (not a bare uint64) so the watcher can use
@@ -474,9 +484,11 @@ func (w *SessionWatcher) releaseStaleClaims(ctx context.Context, head uint64) {
 			continue
 		}
 		if err := lc.ReleaseClaim(ctx, reqID); err != nil {
-			w.releaseFails[reqID]++
+			if refusedByContract(err) {
+				w.releaseFails[reqID]++
+			}
 			giveUp := w.releaseFails[reqID] >= releaseMaxAttempts
-			w.log.Warn("releaseClaim failed", "reqId", reqID, "attempt", w.releaseFails[reqID],
+			w.log.Warn("releaseClaim failed", "reqId", reqID, "reverts", w.releaseFails[reqID],
 				"givingUp", giveUp, "error", err)
 			if giveUp {
 				w.forget(reqID)
