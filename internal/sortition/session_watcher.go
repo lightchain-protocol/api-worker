@@ -19,6 +19,11 @@ const cursorSessionRequested = "session_requested"
 // watcher gives it up (a pruned-history RPC would otherwise fail it forever).
 const reseedMaxAttempts = 10
 
+// releaseMaxAttempts bounds how many passes retry a releaseClaim that keeps
+// failing before the watcher forgets the claim (a SessionManager without
+// releaseClaim would otherwise be asked forever).
+const releaseMaxAttempts = 3
+
 // ClaimClient is the narrow chain interface the SessionWatcher needs.
 // Head returns chain.HeadInfo (not a bare uint64) so the watcher can use
 // head.Number with the same confirmations-guard pattern as the release Reconciler.
@@ -53,6 +58,9 @@ type LifecycleClient interface {
 	GetChosenWorker(ctx context.Context, reqID uint64) (common.Address, error)
 	DeclineSession(ctx context.Context, reqID uint64) error
 	ReleaseClaim(ctx context.Context, reqID uint64) error
+	// AtCapacity is whether the chain counts the worker as full: jobs in
+	// flight plus unadopted claims, which the local job counter does not see.
+	AtCapacity(ctx context.Context, worker common.Address) (bool, error)
 }
 
 // SessionWatcherOpts carries all configuration for a SessionWatcher.
@@ -126,8 +134,13 @@ type SessionWatcher struct {
 	// chosen caches each pending request's chosen worker (immutable once set).
 	chosen map[uint64]common.Address
 	// claims maps a request this worker claimed to the head block it claimed
-	// at, until the requester adopts it or the worker releases it.
+	// at (or found the claim at, after a restart), until the requester adopts
+	// it or the worker releases it.
 	claims map[uint64]uint64
+	// releaseFails counts the failed releaseClaim calls per claim.
+	releaseFails map[uint64]int
+	// full caches AtCapacity for one pass (nil = not read yet this pass).
+	full *bool
 }
 
 // NewSessionWatcher constructs a SessionWatcher from the given options.
@@ -165,6 +178,7 @@ func NewSessionWatcher(o SessionWatcherOpts) *SessionWatcher {
 		declineWhenFull: o.DeclineWhenFull,
 		chosen:          make(map[uint64]common.Address),
 		claims:          make(map[uint64]uint64),
+		releaseFails:    make(map[uint64]int),
 	}
 }
 
@@ -213,6 +227,7 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	w.full = nil
 
 	// Underflow guard: head.Number < confs wraps on uint64 subtraction.
 	// Mirror the reconciler pattern exactly (reconciler.go:97-102).
@@ -276,6 +291,11 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 		}
 
 		if ri.Status != 0 { // not Open (Claimed=1, Ready=2, Expired=3)
+			if ri.Status == 1 && ri.Worker == w.worker {
+				// Our claim, not adopted yet: one made before a restart, or
+				// one whose claim call failed but landed.
+				w.track(reqID, head.Number)
+			}
 			w.drop(reqID)
 			continue
 		}
@@ -324,10 +344,11 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 			}
 		}
 
-		if int(w.counter.Load()) >= w.maxJobs {
-			// At capacity: a request that named this worker is turned down so it
-			// does not wait for us; every other request stays pending and is
-			// re-tried next pass.
+		if int(w.counter.Load()) >= w.maxJobs || w.namedAndFullOnChain(ctx, reqID) {
+			// At capacity (locally, or on chain where unadopted claims count):
+			// a request that named this worker is turned down so it does not
+			// wait for us; every other request stays pending and is re-tried
+			// next pass.
 			if w.declineIfMine(ctx, reqID, "at capacity") {
 				w.drop(reqID)
 			}
@@ -347,8 +368,10 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 				w.log.Debug("claim not landed", "reqId", reqID, "error", err)
 			} else {
 				w.log.Info("claimed session request", "reqId", reqID)
-				w.claims[reqID] = head.Number
 			}
+			// Tracked either way: a claim whose receipt wait failed may have
+			// landed. One that did not is forgotten at release time.
+			w.track(reqID, head.Number)
 			// Remove optimistically: if our tx lost the race the request's
 			// status will be non-Open on the next pass and it would be pruned
 			// from pending then anyway.
@@ -375,6 +398,38 @@ func (w *SessionWatcher) chosenFor(ctx context.Context, lc LifecycleClient, reqI
 	}
 	w.chosen[reqID] = c
 	return c, true
+}
+
+// namedAndFullOnChain reports whether reqID named this worker while the chain
+// counts it as full. The chain is read at most once per pass, and only when
+// declining is on; a read error counts as not full.
+func (w *SessionWatcher) namedAndFullOnChain(ctx context.Context, reqID uint64) bool {
+	lc, ok := w.c.(LifecycleClient)
+	if !ok || !w.declineWhenFull {
+		return false
+	}
+	if c, ok := w.chosenFor(ctx, lc, reqID); !ok || c != w.worker {
+		return false
+	}
+	if w.full == nil {
+		full, err := lc.AtCapacity(ctx, w.worker)
+		if err != nil {
+			w.log.Debug("on-chain capacity not read", "error", err)
+		}
+		w.full = &full
+	}
+	return *w.full
+}
+
+// track starts the adopt timeout of a claim this worker holds, unless it is
+// already running. Only a watcher that releases claims keeps them.
+func (w *SessionWatcher) track(reqID, at uint64) {
+	if _, ok := w.c.(LifecycleClient); !ok || w.adoptTimeout == 0 {
+		return
+	}
+	if _, ok := w.claims[reqID]; !ok {
+		w.claims[reqID] = at
+	}
 }
 
 // declineIfMine turns down an open request that named this worker, when
@@ -415,17 +470,29 @@ func (w *SessionWatcher) releaseStaleClaims(ctx context.Context, head uint64) {
 			continue
 		}
 		if ri.Status != 1 || ri.Worker != w.worker { // adopted, closed, or not ours
-			delete(w.claims, reqID)
+			w.forget(reqID)
 			continue
 		}
 		if err := lc.ReleaseClaim(ctx, reqID); err != nil {
-			w.log.Warn("releaseClaim failed", "reqId", reqID, "error", err)
+			w.releaseFails[reqID]++
+			giveUp := w.releaseFails[reqID] >= releaseMaxAttempts
+			w.log.Warn("releaseClaim failed", "reqId", reqID, "attempt", w.releaseFails[reqID],
+				"givingUp", giveUp, "error", err)
+			if giveUp {
+				w.forget(reqID)
+			}
 			continue
 		}
 		w.log.Info("released a claim its requester never adopted", "reqId", reqID,
 			"claimedAtBlock", at, "waitedBlocks", head-at)
-		delete(w.claims, reqID)
+		w.forget(reqID)
 	}
+}
+
+// forget stops tracking a claim.
+func (w *SessionWatcher) forget(reqID uint64) {
+	delete(w.claims, reqID)
+	delete(w.releaseFails, reqID)
 }
 
 // drop forgets a request.
