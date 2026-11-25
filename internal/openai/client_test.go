@@ -123,6 +123,48 @@ func TestRequest_ThinkFalseTurnsReasoningOffOnOpenRouter(t *testing.T) {
 	assert.Nil(t, on.request(ctx, "gpt-oss:20b", nil, false).Reasoning)
 }
 
+func TestRequest_ThinkFalseTurnsThinkingOffOnZAI(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	off := ollama.ClientOptions{Think: ollama.ThinkSetting(false)}
+	for _, base := range []string{"https://api.z.ai/api/paas/v4", "https://open.bigmodel.cn/api/paas/v4/"} {
+		zai := NewClient(base, "", nil, time.Second, off)
+		req := zai.request(ctx, "glm-4.5-air", nil, false)
+		assert.Equal(t, &thinkingSwitch{Type: "disabled"}, req.Thinking, base)
+		assert.Nil(t, req.Reasoning, "OpenRouter's reasoning object is not sent to %s", base)
+
+		// a think level is sent instead, as Ollama does
+		level := zai.WithOverrides(func(o *ollama.ClientOptions) { o.ThinkLevel = "low" })
+		assert.Nil(t, level.request(ctx, "glm-4.5-air", nil, false).Thinking, base)
+	}
+
+	on := NewClient("https://api.z.ai/api/paas/v4", "", nil, time.Second, ollama.ClientOptions{Think: ollama.ThinkSetting(true)})
+	assert.Nil(t, on.request(ctx, "glm-4.5-air", nil, false).Thinking)
+
+	// any other server may reject a field it does not know
+	other := NewClient("https://api.together.xyz/v1", "", nil, time.Second, off)
+	assert.Nil(t, other.request(ctx, "glm-4.5-air", nil, false).Thinking)
+	or := NewClient("https://openrouter.ai/api/v1", "", testRoutes, time.Second, off)
+	or.params = nil
+	assert.Nil(t, or.request(ctx, "gpt-oss:20b", nil, false).Thinking)
+}
+
+func TestRequest_ZAIThinkingSwitchOnTheWire(t *testing.T) {
+	t.Parallel()
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body = decodeRequest(t, r)
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := NewClient(srv.URL, "", nil, time.Second, ollama.ClientOptions{Think: ollama.ThinkSetting(false)})
+	c.zai = true
+	_, err := c.Generate(context.Background(), "glm-4.5-air", "hi")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"type": "disabled"}, body["thinking"])
+	assert.NotContains(t, body, "reasoning")
+}
+
 // endpointsServer serves OpenRouter's endpoints listing: the pinned provider
 // of qwen3-vl takes no reasoning, gemma's takes no reasoning_effort, and
 // gpt-oss's take both. Chat completions answer "ok".

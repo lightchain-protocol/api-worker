@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -102,7 +103,17 @@ type JobWatcher struct {
 	// sortition mode this watcher is the counter's only source (no Asynq
 	// server or gateway client runs), so the larger of the two is exactly
 	// the jobs in flight, with none counted twice.
-	launched  atomic.Int32
+	launched atomic.Int32
+	// jobs tracks the serve goroutines, so a shutdown can wait for them.
+	jobs sync.WaitGroup
+	// jobCtx is what jobs run under. It is not the watcher's own context:
+	// a shutdown signal stops new work by cancelling that one, while a job
+	// already running keeps going until Drain gives up on it and calls
+	// stopJobs. Cancelling a job mid-inference throws the work away and
+	// leaves it acknowledged on chain until its deadline, when the
+	// requester's claimTimeout slashes this worker.
+	jobCtx    context.Context
+	stopJobs  context.CancelFunc
 	interval  time.Duration
 	log       *slog.Logger
 	syncServe bool
@@ -123,7 +134,10 @@ func NewJobWatcher(o JobWatcherOpts) *JobWatcher {
 	if retryLimit == 0 {
 		retryLimit = 10
 	}
+	jobCtx, stopJobs := context.WithCancel(context.Background())
 	return &JobWatcher{
+		jobCtx:            jobCtx,
+		stopJobs:          stopJobs,
 		c:                 o.Client,
 		keys:              o.KeyChecker,
 		sink:              o.Sink,
@@ -334,12 +348,15 @@ func (w *JobWatcher) RunOnce(ctx context.Context) error {
 
 			w.served[ev.JobID] = ev.BlockNumber
 			w.launched.Add(1)
+			w.jobs.Add(1)
+			// The job keeps ctx's values but not its cancellation (see jobCtx).
+			base := context.WithoutCancel(ctx)
 			if w.syncServe {
 				// Test hook: synchronous serve makes tests deterministic without
 				// goroutine synchronisation primitives or polling.
-				w.serve(ctx, payload)
+				w.serve(base, payload)
 			} else {
-				go w.serve(ctx, payload)
+				go w.serve(base, payload)
 			}
 		}
 
@@ -352,12 +369,43 @@ func (w *JobWatcher) RunOnce(ctx context.Context) error {
 	return nil
 }
 
-// serve hands one job to the sink; launched was incremented for it.
-func (w *JobWatcher) serve(ctx context.Context, payload pipeline.JobPayload) {
+// serve hands one job to the sink; launched and jobs were incremented for it.
+// The job is cancelled only by stopJobs.
+func (w *JobWatcher) serve(base context.Context, payload pipeline.JobPayload) {
+	defer w.jobs.Done()
 	defer w.launched.Add(-1)
+	ctx, cancel := context.WithCancel(base)
+	defer cancel()
+	defer context.AfterFunc(w.jobCtx, cancel)()
 	if err := w.sink.HandleJobPayload(ctx, payload); err != nil {
 		w.log.Warn("serve job failed", "jobId", payload.JobID, "error", err)
 	}
+}
+
+// Drain waits for the jobs already running to finish, until ctx is done; then
+// it cancels the ones left and waits for them to return. Call it after the
+// context passed to Start is cancelled, so no new job starts meanwhile. It
+// reports how many jobs were cancelled.
+func (w *JobWatcher) Drain(ctx context.Context) int {
+	done := make(chan struct{})
+	go func() {
+		w.jobs.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return 0
+	case <-ctx.Done():
+	}
+	left := int(w.launched.Load())
+	w.stopJobs()
+	<-done
+	return left
+}
+
+// InFlight is the number of jobs this watcher started that are still running.
+func (w *JobWatcher) InFlight() int {
+	return int(w.launched.Load())
 }
 
 // inFlight is the number of jobs running: the pipeline's count, or the

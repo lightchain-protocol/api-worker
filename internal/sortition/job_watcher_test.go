@@ -624,3 +624,75 @@ func TestJobWatcher_GivenUpJobIsNotRetriedOnRescan(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(100), got)
 }
+
+// ctxSink is a sink whose jobs run until released or until their context is
+// cancelled, recording which.
+type ctxSink struct {
+	release   chan struct{}
+	started   atomic.Int32
+	finished  atomic.Int32
+	cancelled atomic.Int32
+}
+
+func (c *ctxSink) HandleJobPayload(ctx context.Context, _ pipeline.JobPayload) error {
+	c.started.Add(1)
+	select {
+	case <-c.release:
+		c.finished.Add(1)
+		return nil
+	case <-ctx.Done():
+		c.cancelled.Add(1)
+		return ctx.Err()
+	}
+}
+
+// TestJobWatcher_ShutdownLetsRunningJobsFinish: cancelling the watcher's
+// context (the shutdown signal) does not cancel the jobs it started; Drain
+// waits for them.
+func TestJobWatcher_ShutdownLetsRunningJobsFinish(t *testing.T) {
+	var counter atomic.Int32
+	sink := &ctxSink{release: make(chan struct{})}
+	jw, _ := asyncJW(t, sixJobs(2, false), sink, &counter, 4)
+
+	ctx, signal := context.WithCancel(context.Background())
+	require.NoError(t, jw.RunOnce(ctx))
+	require.Eventually(t, func() bool { return sink.started.Load() == 2 }, 2*time.Second, time.Millisecond)
+	signal()
+	require.Equal(t, 2, jw.InFlight())
+
+	drained := make(chan int)
+	go func() { drained <- jw.Drain(context.Background()) }()
+	require.Never(t, func() bool { return len(drained) > 0 || sink.cancelled.Load() > 0 }, 50*time.Millisecond, time.Millisecond,
+		"Drain returned or a job was cancelled while jobs were still running")
+	close(sink.release)
+	require.Equal(t, 0, <-drained, "no job cancelled")
+	require.Equal(t, int32(2), sink.finished.Load())
+	require.Equal(t, 0, jw.InFlight())
+}
+
+// TestJobWatcher_DrainTimeoutCancelsJobs: jobs still running when the drain
+// timeout passes are cancelled, and Drain returns once they have stopped.
+func TestJobWatcher_DrainTimeoutCancelsJobs(t *testing.T) {
+	var counter atomic.Int32
+	sink := &ctxSink{release: make(chan struct{})}
+	defer close(sink.release)
+	jw, _ := asyncJW(t, sixJobs(3, false), sink, &counter, 4)
+
+	require.NoError(t, jw.RunOnce(context.Background()))
+	require.Eventually(t, func() bool { return sink.started.Load() == 3 }, 2*time.Second, time.Millisecond)
+
+	timeout, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	require.Equal(t, 3, jw.Drain(timeout))
+	require.Equal(t, int32(3), sink.cancelled.Load())
+	require.Equal(t, 0, jw.InFlight())
+}
+
+// TestJobWatcher_DrainWithNothingRunning returns at once.
+func TestJobWatcher_DrainWithNothingRunning(t *testing.T) {
+	var counter atomic.Int32
+	jw, _ := asyncJW(t, sixJobs(0, false), &ctxSink{}, &counter, 4)
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Equal(t, 0, jw.Drain(done))
+}

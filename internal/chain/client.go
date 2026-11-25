@@ -239,6 +239,17 @@ func (c *ChainClient) DeregisterWorker(ctx context.Context) error {
 	})
 }
 
+// TopUpStake submits a topUpStake transaction adding amount (msg.value) to the
+// worker's global stake. Once the stake is back at the on-chain minimum the
+// registry re-adds the worker to the eligible set of every model it supports
+// (unless it is suspended), which is how a worker recovers after a slash took
+// it below the minimum.
+func (c *ChainClient) TopUpStake(ctx context.Context, amount *big.Int) error {
+	return c.submitPreparedTx(ctx, "TopUpStake", amount, func(opts *bind.TransactOpts) (*types.Transaction, error) {
+		return c.registry.TopUpStake(opts)
+	})
+}
+
 // GetMinWorkerStake reads the minimum stake required to register from the AIConfig contract.
 func (c *ChainClient) GetMinWorkerStake(ctx context.Context) (*big.Int, error) {
 	stake, err := c.aiConfig.GetMinWorkerStake(&bind.CallOpts{Context: ctx})

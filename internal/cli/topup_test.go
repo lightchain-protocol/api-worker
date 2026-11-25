@@ -1,0 +1,121 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"math/big"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+)
+
+type fakeStake struct {
+	registered bool
+	stake, min *big.Int
+	sent       []*big.Int
+	sendErr    error
+}
+
+func (f *fakeStake) IsWorkerRegistered(context.Context, common.Address) (bool, error) {
+	return f.registered, nil
+}
+func (f *fakeStake) GetWorkerStake(context.Context, common.Address) (*big.Int, error) {
+	return new(big.Int).Set(f.stake), nil
+}
+func (f *fakeStake) GetMinWorkerStake(context.Context) (*big.Int, error) { return f.min, nil }
+func (f *fakeStake) TopUpStake(_ context.Context, amount *big.Int) error {
+	if f.sendErr != nil {
+		return f.sendErr
+	}
+	f.sent = append(f.sent, amount)
+	f.stake = new(big.Int).Add(f.stake, amount)
+	return nil
+}
+
+func topUpHandler(out *bytes.Buffer) *Handler {
+	return &Handler{WorkerAddr: common.HexToAddress("0xB945"), Out: out, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+}
+
+func TestTopUp_DefaultAddsShortfallAfterSlash(t *testing.T) {
+	f := &fakeStake{registered: true, stake: lcaiWei(4750), min: lcaiWei(5000)}
+	var out bytes.Buffer
+	if err := topUpHandler(&out).TopUp(context.Background(), f, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sent) != 1 || f.sent[0].Cmp(lcaiWei(250)) != 0 {
+		t.Fatalf("sent %v, want exactly 250 LCAI", f.sent)
+	}
+	if !strings.Contains(out.String(), "eligible again") {
+		t.Fatalf("output does not confirm recovery:\n%s", out.String())
+	}
+}
+
+func TestTopUp_DefaultNoopAtMinimum(t *testing.T) {
+	f := &fakeStake{registered: true, stake: lcaiWei(5000), min: lcaiWei(5000)}
+	var out bytes.Buffer
+	if err := topUpHandler(&out).TopUp(context.Background(), f, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sent) != 0 {
+		t.Fatalf("sent %v at the minimum, want nothing", f.sent)
+	}
+}
+
+func TestTopUp_ExplicitAmount(t *testing.T) {
+	f := &fakeStake{registered: true, stake: lcaiWei(5000), min: lcaiWei(5000)}
+	var out bytes.Buffer
+	if err := topUpHandler(&out).TopUp(context.Background(), f, lcaiWei(100)); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sent) != 1 || f.sent[0].Cmp(lcaiWei(100)) != 0 {
+		t.Fatalf("sent %v, want 100 LCAI", f.sent)
+	}
+}
+
+func TestTopUp_ExplicitAmountStillShort(t *testing.T) {
+	f := &fakeStake{registered: true, stake: lcaiWei(4000), min: lcaiWei(5000)}
+	var out bytes.Buffer
+	if err := topUpHandler(&out).TopUp(context.Background(), f, lcaiWei(100)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "900 LCAI below the minimum") {
+		t.Fatalf("output does not report the remaining shortfall:\n%s", out.String())
+	}
+}
+
+func TestTopUp_Refusals(t *testing.T) {
+	var out bytes.Buffer
+	h := topUpHandler(&out)
+	if err := h.TopUp(context.Background(), &fakeStake{stake: lcaiWei(0), min: lcaiWei(5000)}, nil); err == nil {
+		t.Fatal("unregistered worker: want an error")
+	}
+	f := &fakeStake{registered: true, stake: lcaiWei(1), min: lcaiWei(5000)}
+	if err := h.TopUp(context.Background(), f, big.NewInt(0)); err == nil || len(f.sent) != 0 {
+		t.Fatalf("zero amount: err %v sent %v, want refusal", err, f.sent)
+	}
+	f.sendErr = errors.New("reverted")
+	if err := h.TopUp(context.Background(), f, nil); err == nil {
+		t.Fatal("reverted tx: want an error")
+	}
+}
+
+func TestParseLCAI(t *testing.T) {
+	for in, want := range map[string]string{
+		"250": "250000000000000000000", "0.5": "500000000000000000", ".25": "250000000000000000",
+		"1.000000000000000001": "1000000000000000001",
+	} {
+		got, err := ParseLCAI(in)
+		if err != nil || got.String() != want {
+			t.Errorf("ParseLCAI(%q) = %v, %v; want %s", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", ".", "1.", "-1", "1e3", "1,000", "0x10", "1.0000000000000000001"} {
+		if _, err := ParseLCAI(in); err == nil {
+			t.Errorf("ParseLCAI(%q): want an error", in)
+		}
+	}
+}
