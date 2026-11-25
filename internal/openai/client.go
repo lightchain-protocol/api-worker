@@ -136,14 +136,14 @@ func isOpenRouter(baseURL string) bool {
 	return h == "openrouter.ai" || strings.HasSuffix(h, ".openrouter.ai")
 }
 
-// host is baseURL's host name in lower case (host names are
-// case-insensitive), or "" when baseURL does not parse.
+// host is baseURL's host name in lower case and without a trailing dot (both
+// name the same host), or "" when baseURL does not parse.
 func host(baseURL string) string {
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return ""
 	}
-	return strings.ToLower(u.Hostname())
+	return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 }
 
 // isZAI reports whether baseURL is Z.ai's API (api.z.ai, or open.bigmodel.cn

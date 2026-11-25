@@ -69,6 +69,13 @@ func (oneJob) GetSessionEncWorkerKey(context.Context, uint64) ([]byte, error) {
 	return []byte("enc"), nil
 }
 
+// noJobs is a JobRegistry with no jobs.
+type noJobs struct{ oneJob }
+
+func (noJobs) FilterJobSubmitted(context.Context, uint64, uint64) ([]chain.JobSubmittedEvent, error) {
+	return nil, nil
+}
+
 type canDecrypt struct{}
 
 func (canDecrypt) CanDecryptSessionKey([]byte) bool { return true }
@@ -181,4 +188,73 @@ func TestRunSortitionMode_StopWaitsForJobsAndTheirFrames(t *testing.T) {
 		t.Fatal("runSortitionMode did not return")
 	}
 	require.Equal(t, int32(job.frames), received.Load(), "frames still queued at exit were dropped")
+}
+
+// stalledIngress accepts the stream and then never reads from it, so the
+// close handshake gets no answer.
+func stalledIngress(t *testing.T) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/auth/challenge", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"message":"challenge","expiresAt":"2036-01-01T00:00:00Z"}`))
+	})
+	mux.HandleFunc("POST /api/auth/verify", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"token":"t","wallet":"0xabc","expiresAt":"2036-01-01T00:00:00Z"}`))
+	})
+	mux.HandleFunc("GET /api/stream/responses", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		<-r.Context().Done()
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+// A gateway that stops answering must not take the teardown's time: the
+// stream is best-effort, so the stop gives up on it and still tears down
+// within the budget.
+func TestRunSortitionMode_StalledGatewayLeavesTheTeardownItsTime(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ts := stalledIngress(t)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	pub := gw.NewStreamPublisher(gw.NewClient(ts.URL, key, logger), logger)
+
+	dir := t.TempDir()
+	cursors, err := sortition.NewCursorStore(filepath.Join(dir, "cursors"))
+	require.NoError(t, err)
+	keys, err := keystore.NewSessionKeyStore(filepath.Join(dir, "session-keys.enc"), "test-passphrase")
+	require.NoError(t, err)
+	var counter atomic.Int32
+	s := &Service{
+		cfg:        &config.Config{ShutdownTimeout: 4 * time.Second},
+		logger:     logger,
+		workerAddr: shutdownTestWorker,
+		sessionWatcher: sortition.NewSessionWatcher(sortition.SessionWatcherOpts{
+			Client: noRequests{}, Cursor: cursors, Worker: shutdownTestWorker, JobCounter: &counter,
+			MaxConcurrent: 2, PollInterval: 5 * time.Millisecond, Logger: logger,
+		}),
+		jobWatcher: sortition.NewJobWatcher(sortition.JobWatcherOpts{
+			Client: noJobs{}, KeyChecker: canDecrypt{}, Sink: nil, Cursor: cursors, Worker: shutdownTestWorker,
+			JobCounter: &counter, MaxConcurrent: 2, PollInterval: 5 * time.Millisecond, Logger: logger,
+		}),
+		sessionKeyStore: keys,
+		streamPub:       pub,
+	}
+
+	signal, sendSignal := context.WithCancel(context.Background())
+	returned := make(chan error, 1)
+	go func() { returned <- s.runSortitionMode(signal, func() {}) }()
+	require.Eventually(t, pub.Connected, 3*time.Second, time.Millisecond, "stream never connected")
+	sendSignal()
+	select {
+	case err := <-returned:
+		require.NoError(t, err, "the teardown ran out of time")
+	case <-time.After(10 * time.Second):
+		t.Fatal("runSortitionMode did not return")
+	}
 }

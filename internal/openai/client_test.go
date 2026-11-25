@@ -467,6 +467,7 @@ func TestProviderHostMatching(t *testing.T) {
 	for url, want := range map[string]bool{
 		"https://api.z.ai/api/paas/v4":         true,
 		"https://API.Z.AI/api/paas/v4":         true,
+		"https://api.z.ai./api/paas/v4":        true,
 		"https://open.bigmodel.cn/api/paas/v4": true,
 		"https://api.z.ai.evil.com/v4":         false,
 		"https://evil.com/api.z.ai/v4":         false,
