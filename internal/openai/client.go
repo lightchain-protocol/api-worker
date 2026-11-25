@@ -49,6 +49,9 @@ type Client struct {
 	apiKey     string
 	models     map[string]inferenceapi.Route
 	openRouter bool
+	// zai is set for Z.ai's API, which turns a GLM model's thinking off
+	// through its own "thinking" object rather than OpenRouter's.
+	zai        bool
 	httpClient *http.Client
 	opts       ollama.ClientOptions
 	// params holds what each route's endpoints accept (OpenRouter only;
@@ -68,6 +71,7 @@ func NewClient(baseURL, apiKey string, models map[string]inferenceapi.Route, tim
 		apiKey:     apiKey,
 		models:     models,
 		openRouter: isOpenRouter(baseURL),
+		zai:        isZAI(baseURL),
 		httpClient: &http.Client{Timeout: timeout},
 		opts:       opts,
 	}
@@ -130,6 +134,19 @@ func (c *Client) OpenRouter() bool {
 func isOpenRouter(baseURL string) bool {
 	u, err := url.Parse(baseURL)
 	return err == nil && (u.Hostname() == "openrouter.ai" || strings.HasSuffix(u.Hostname(), ".openrouter.ai"))
+}
+
+// isZAI reports whether baseURL is Z.ai's API (api.z.ai, or open.bigmodel.cn
+// in mainland China). Its GLM models think by default and take
+// {"thinking":{"type":"disabled"}} to stop; any other server may reject a
+// field it does not know, so it is sent nowhere else.
+func isZAI(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	h := u.Hostname()
+	return h == "api.z.ai" || h == "open.bigmodel.cn"
 }
 
 // WithOverrides returns a shallow copy whose per-request knobs are replaced,
@@ -196,6 +213,12 @@ type reasoning struct {
 	Enabled bool `json:"enabled"`
 }
 
+// thinkingSwitch is Z.ai's thinking object, sent only to turn thinking off
+// for the same reason as reasoning.
+type thinkingSwitch struct {
+	Type string `json:"type"`
+}
+
 type chatRequest struct {
 	Model           string                            `json:"model"`
 	Messages        []message                         `json:"messages"`
@@ -206,6 +229,7 @@ type chatRequest struct {
 	MaxTokens       int                               `json:"max_tokens,omitempty"`
 	ReasoningEffort string                            `json:"reasoning_effort,omitempty"`
 	Reasoning       *reasoning                        `json:"reasoning,omitempty"`
+	Thinking        *thinkingSwitch                   `json:"thinking,omitempty"`
 	ResponseFormat  *responseFormat                   `json:"response_format,omitempty"`
 	Provider        *inferenceapi.ProviderPreferences `json:"provider,omitempty"`
 }
@@ -402,6 +426,12 @@ func (c *Client) request(ctx context.Context, model string, messages []ollama.Ch
 	// Ollama's think=false. ThinkLevel takes precedence, as it does there.
 	if c.openRouter && c.opts.ThinkLevel == "" && c.opts.Think != nil && !*c.opts.Think {
 		req.Reasoning = &reasoning{Enabled: false}
+	}
+	// Without this a GLM model thinks on every job, and thinking shares
+	// max_tokens with the answer: a longer answer runs out of budget mid-thought
+	// and the job fails with an empty response.
+	if c.zai && c.opts.ThinkLevel == "" && c.opts.Think != nil && !*c.opts.Think {
+		req.Thinking = &thinkingSwitch{Type: "disabled"}
 	}
 	// A pinned route requires its provider to take every parameter sent, so
 	// one it does not list would fail the request; the disputer drops the
