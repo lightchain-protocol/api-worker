@@ -92,7 +92,7 @@ ENCRYPTION_KEYSTORE_PATH=/etc/lightchain/worker/encryption.key
 SUPPORTED_MODELS=llama3-8b
 OLLAMA_URL=http://localhost:11434
 
-# how long a stop waits for in-flight jobs (keep it under the unit's TimeoutStopSec)
+# how long a whole stop may take, in-flight jobs included (keep it under the unit's TimeoutStopSec)
 SHUTDOWN_TIMEOUT=240s
 
 # state that must survive restarts
@@ -190,7 +190,7 @@ On its first start the worker reads the chain's session history to set its curso
 | Add a model | `ollama pull NAME`, append it to `SUPPORTED_MODELS`, `lcw init`, `sudo systemctl restart lightchain-worker` |
 | Earnings | `lcw balance`; `lcw withdraw` moves them to the worker address |
 | Upgrade | re-run the installer, then `sudo systemctl restart lightchain-worker` |
-| Stop | `sudo systemctl stop lightchain-worker` drains first: no new sessions, and in-flight jobs get up to `SHUTDOWN_TIMEOUT` to finish |
+| Stop | `sudo systemctl stop lightchain-worker` drains first: no new sessions or jobs, and in-flight jobs get to finish; the whole stop fits in `SHUTDOWN_TIMEOUT` (the last 10 s are kept for the teardown) |
 | Leave | stop the service, then `lcw deregister` returns the stake once no jobs are active |
 
 Fees accrue in JobRegistry, and the worker settles them to its balance after the dispute window. Timeouts and lost disputes slash a share of the minimum stake, and three offenses suspend the worker for a cooldown. Keep the host up and the models loaded, and avoid killing the service mid-job.

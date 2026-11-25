@@ -1027,7 +1027,7 @@ func (s *Service) Run(ctx context.Context) error {
 
 	// Sortition mode takes precedence — checked before gateway/direct.
 	if s.sessionWatcher != nil {
-		return s.runSortitionMode(sigCtx, runCancel)
+		return s.runSortitionMode(sigCtx, stop)
 	}
 
 	// Gateway mode: poll loop + gateway heartbeat
@@ -1153,7 +1153,7 @@ func (s *Service) runGatewayMode(ctx context.Context, cancel context.CancelFunc)
 // the chain for SessionRequested events and claims eligible sessions; the
 // JobWatcher serves their JobSubmitted events directly into the pipeline.
 // No dispatcher or worker-gateway is involved.
-func (s *Service) runSortitionMode(ctx context.Context, _ context.CancelFunc) error {
+func (s *Service) runSortitionMode(ctx context.Context, stopSignals context.CancelFunc) error {
 	s.logger.Info("worker sidecar running (sortition mode) — waiting for shutdown signal")
 
 	// Release subsystem runs identically across all modes.
@@ -1181,6 +1181,8 @@ func (s *Service) runSortitionMode(ctx context.Context, _ context.CancelFunc) er
 	go s.jobWatcher.Start(ctx)
 
 	<-ctx.Done()
+	stopSignals() // a second signal now kills the process instead of being swallowed
+	drainBy, teardownBy := shutdownDeadlines(time.Now(), s.cfg.ShutdownTimeout)
 	s.logger.Info("shutdown signal received, stopping gracefully")
 
 	// Set the drain marker so new sessions stop being routed to this worker
@@ -1188,13 +1190,14 @@ func (s *Service) runSortitionMode(ctx context.Context, _ context.CancelFunc) er
 	// via the gateway; internal profile writes directly to Redis.
 	s.markDrainOnShutdown(s.gwClient != nil)
 
-	// The watchers stopped with ctx, so nothing new starts; let the jobs
-	// already running finish, up to SHUTDOWN_TIMEOUT. The container's stop
-	// grace period must be longer, or the runtime kills the process first.
+	// Drain starts no new job, even from a pass still under way, and lets
+	// the jobs already running finish. The drain and the teardown after it
+	// share one SHUTDOWN_TIMEOUT, counted from the signal; the container's
+	// stop grace period must be longer, or the runtime kills the process first.
 	if running := s.jobWatcher.InFlight(); running > 0 {
-		s.logger.Info("waiting for in-flight jobs to finish", "jobs", running, "timeout", s.cfg.ShutdownTimeout)
+		s.logger.Info("waiting for in-flight jobs to finish", "jobs", running, "until", drainBy)
 	}
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
+	drainCtx, drainCancel := context.WithDeadline(context.Background(), drainBy)
 	cancelled := s.jobWatcher.Drain(drainCtx)
 	drainCancel()
 	if cancelled > 0 {
@@ -1202,9 +1205,21 @@ func (s *Service) runSortitionMode(ctx context.Context, _ context.CancelFunc) er
 	}
 	stopEgress()
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
+	shutdownCtx, shutdownCancel := context.WithDeadline(context.Background(), teardownBy)
 	defer shutdownCancel()
 	return s.shutdown(shutdownCtx)
+}
+
+// teardownReserve is the part of SHUTDOWN_TIMEOUT kept for the teardown
+// after the jobs' drain (at most half the budget).
+const teardownReserve = 10 * time.Second
+
+// shutdownDeadlines splits one SHUTDOWN_TIMEOUT, counted from the signal,
+// between waiting for jobs and the teardown after it, so a stop never takes
+// longer than the budget.
+func shutdownDeadlines(signal time.Time, budget time.Duration) (drainBy, teardownBy time.Time) {
+	reserve := min(teardownReserve, budget/2)
+	return signal.Add(budget - reserve), signal.Add(budget)
 }
 
 // markDrainOnShutdown writes the drain marker as the worker exits. Failure
