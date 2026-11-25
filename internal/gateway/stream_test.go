@@ -28,7 +28,7 @@ func newFakeGateway(t *testing.T, wsEnabled bool) (*fakeGateway, *httptest.Serve
 	f := &fakeGateway{
 		t:         t,
 		wsEnabled: wsEnabled,
-		frames:    make(chan pkgtypes.PubSubMessage, 16),
+		frames:    make(chan pkgtypes.PubSubMessage, 64),
 		bulk:      make(chan map[string]interface{}, 16),
 	}
 	mux := http.NewServeMux()
@@ -129,5 +129,38 @@ func TestStreamPublisherCompleteFallsBackToHTTP(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no HTTP fallback publish")
+	}
+}
+
+// Frames still queued when the stream is told to stop (jobs that finished just
+// before the shutdown) are sent before the socket closes, and Run returns.
+func TestStreamPublisherFlushesQueuedFramesOnStop(t *testing.T) {
+	fake, ts := newFakeGateway(t, true)
+	client := NewClient(ts.URL, nil, discardLogger())
+	client.token = "test-token"
+	client.expiresAt = time.Now().Add(time.Hour)
+	pub := NewStreamPublisher(client, discardLogger())
+
+	conn, err := pub.dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 20
+	for i := uint32(1); i <= n; i++ {
+		pub.PublishChunk(context.Background(), 9, 42, "corr-1", i, pkgtypes.FrameKindText, []byte("delta"))
+	}
+	stopped, stop := context.WithCancel(context.Background())
+	stop()
+	pub.pump(stopped, conn)
+
+	for i := uint32(1); i <= n; i++ {
+		select {
+		case got := <-fake.frames:
+			if got.Sequence != i {
+				t.Fatalf("frame %d arrived as sequence %d", i, got.Sequence)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("only %d of %d queued frames arrived after the stop", i-1, n)
+		}
 	}
 }
