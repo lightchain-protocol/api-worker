@@ -227,23 +227,29 @@ func KeyTTL(interval time.Duration) time.Duration {
 // that whole write has 5s, so a hung API must leave room for Redis.
 const probeTimeout = 2 * time.Second
 
-// checkOllama performs a GET /api/tags to the Ollama endpoint with a 2s timeout.
-// Returns "ready" on HTTP 200, "unreachable" on any error or non-200 response.
 func (m *Monitor) checkOllama(ctx context.Context) string {
-	if m.cfg.Probe != nil {
+	return CheckStatus(ctx, m.httpClient, m.cfg)
+}
+
+// CheckStatus reports the inference backend's status for a heartbeat: cfg.Probe
+// when set (an API worker), else a GET /api/tags to cfg.OllamaURL, whose wait
+// the client's timeout bounds. Returns "ready" on success, "unreachable" on any
+// error or non-200 response. The Redis and gateway heartbeats both use it.
+func CheckStatus(ctx context.Context, client *http.Client, cfg MonitorConfig) string {
+	if cfg.Probe != nil {
 		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 		defer cancel()
-		if err := m.cfg.Probe(probeCtx); err != nil {
+		if err := cfg.Probe(probeCtx); err != nil {
 			return OllamaStatusUnreachable
 		}
 		return OllamaStatusReady
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.cfg.OllamaURL+"/api/tags", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.OllamaURL+"/api/tags", nil)
 	if err != nil {
 		return OllamaStatusUnreachable
 	}
 
-	resp, err := m.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return OllamaStatusUnreachable
 	}
