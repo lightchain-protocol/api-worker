@@ -102,6 +102,9 @@ type Service struct {
 	advertisedModels []string
 	advertisedCaps   []string
 
+	// heartbeatCfg is how the heartbeat checks the inference backend.
+	heartbeatCfg heartbeat.MonitorConfig
+
 	// Release subsystem. Store is always non-nil (the Tracker writes to it
 	// from the pipeline regardless of cfg.ReleaseEnabled). Scheduler and
 	// Reconciler are nil when ReleaseEnabled=false; in that case the
@@ -580,6 +583,19 @@ func New(cfg *config.Config) (*Service, error) {
 	// disputer finds them to re-run the job, never from a dispatcher's index.
 	handler.SetPriorJobLister(chainClient)
 
+	// How every heartbeat, Redis or gateway, checks the inference backend: an
+	// API worker runs no Ollama and lists its API's models instead.
+	heartbeatCfg := heartbeat.MonitorConfig{
+		Interval:  cfg.HeartbeatInterval,
+		OllamaURL: cfg.OllamaURL,
+	}
+	if apiClient != nil {
+		heartbeatCfg.Probe = cachedProbe(apiProbeInterval, func(ctx context.Context) error {
+			_, err := apiClient.ListModels(ctx)
+			return err
+		})
+	}
+
 	// --- Gateway mode: skip Asynq and direct Redis heartbeat ---
 	// SortitionEnabled takes precedence: if both are set we already warned above
 	// and fall through to the direct-Redis path so the monitor and sortition
@@ -688,6 +704,7 @@ func New(cfg *config.Config) (*Service, error) {
 
 		return &Service{
 			cfg:               cfg,
+			heartbeatCfg:      heartbeatCfg,
 			workerAddr:        workerAddr,
 			chainClient:       chainClient,
 			coordinator:       coordinator,
@@ -730,23 +747,12 @@ func New(cfg *config.Config) (*Service, error) {
 	}
 
 	// Heartbeat monitor — shared job counter for dynamic ActiveJobs/MaxJobs
-	monitorCfg := heartbeat.MonitorConfig{
-		Interval:  cfg.HeartbeatInterval,
-		OllamaURL: cfg.OllamaURL,
-	}
-	if apiClient != nil {
-		monitorCfg.Probe = cachedProbe(apiProbeInterval, func(ctx context.Context) error {
-			_, err := apiClient.ListModels(ctx)
-			return err
-		})
-	}
-
 	// Heartbeat: internal profiles advertise via Redis; the external profile
 	// heartbeats through the gateway HTTP API in runSortitionMode instead.
 	addrHex := checksumHexNoPrefix(workerAddr)
 	var monitor *heartbeat.Monitor
 	if redisClient != nil {
-		monitor = heartbeat.NewMonitor(redisClient, monitorCfg, addrHex, modelHexStrings, capabilities, jobCounter, cfg.MaxConcurrentJobs, logger, metricsCollector)
+		monitor = heartbeat.NewMonitor(redisClient, heartbeatCfg, addrHex, modelHexStrings, capabilities, jobCounter, cfg.MaxConcurrentJobs, logger, metricsCollector)
 
 		// Gate startup on a real heartbeat write
 		startCtx, startCancel := context.WithTimeout(context.Background(), startupHeartbeatTimeout)
@@ -881,6 +887,7 @@ func New(cfg *config.Config) (*Service, error) {
 
 	return &Service{
 		cfg:               cfg,
+		heartbeatCfg:      heartbeatCfg,
 		workerAddr:        workerAddr,
 		chainClient:       chainClient,
 		coordinator:       coordinator,
@@ -1088,8 +1095,11 @@ func (s *Service) Run(ctx context.Context) error {
 func (s *Service) gatewayHeartbeatLoop(ctx context.Context) {
 	ticker := time.NewTicker(s.cfg.HeartbeatInterval)
 	defer ticker.Stop()
+	startedAt := time.Now()
+	ollama := &http.Client{Timeout: 2 * time.Second}
 	for {
-		if err := s.gwClient.SendHeartbeat(ctx, s.gatewayHeartbeatPayload()); err != nil {
+		status := heartbeat.CheckStatus(ctx, ollama, s.heartbeatCfg)
+		if err := s.gwClient.SendHeartbeat(ctx, s.gatewayHeartbeatPayload(status, time.Since(startedAt))); err != nil {
 			s.logger.Warn("gateway heartbeat failed", "error", err)
 		}
 		select {
@@ -1102,16 +1112,19 @@ func (s *Service) gatewayHeartbeatLoop(ctx context.Context) {
 
 // gatewayHeartbeatPayload advertises what the Redis monitor does: the
 // dispatcher routes search sessions on capabilities and protocolVersion, and
-// the explorer compares models against the on-chain eligible set.
-func (s *Service) gatewayHeartbeatPayload() gw.HeartbeatPayload {
+// the explorer compares models against the on-chain eligible set. Status and
+// uptime are measured by the caller: the consumer API stops offering a worker
+// whose runtime reports "unreachable", so a constant here would keep a worker
+// with a dead backend in rotation.
+func (s *Service) gatewayHeartbeatPayload(status string, uptime time.Duration) gw.HeartbeatPayload {
 	return gw.HeartbeatPayload{
 		ActiveJobs:      int(s.jobCounter.Load()),
 		MaxJobs:         s.cfg.MaxConcurrentJobs,
 		Models:          s.advertisedModels,
 		Capabilities:    s.advertisedCaps,
 		ProtocolVersion: pkgtypes.WorkerProtocolVersion,
-		OllamaStatus:    "ready",
-		Uptime:          0, // parity with the legacy gateway-mode loop
+		OllamaStatus:    status,
+		Uptime:          int64(uptime.Seconds()),
 	}
 }
 
