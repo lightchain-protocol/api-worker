@@ -64,14 +64,6 @@ func (g *GatewayPing) Authenticate(ctx context.Context) error {
 	return nil
 }
 
-// Published per-network minimums (LCAI) from the operator docs. The on-chain
-// AIConfig.getMinWorkerStake() is what is enforced; a mismatch is reported so
-// stale docs get noticed, not treated as a failure.
-var publishedMinStakeLCAI = map[int64]int64{
-	8200: 5_000,
-	9200: 50_000,
-}
-
 var networkNames = map[int64]string{
 	8200:  "testnet",
 	9200:  "mainnet",
@@ -207,11 +199,10 @@ func (h *PreflightHandler) checkChain(ctx context.Context, r *report) {
 		r.failf("stake", "read minimum: %v", err)
 		minStake = nil
 	}
+	// The on-chain AIConfig.getMinWorkerStake() is the only minimum that counts;
+	// a figure compiled into the binary goes stale (testnet's went from 5,000 to
+	// 50,000 LCAI) and only produced a warning about itself.
 	if minStake != nil {
-		if pub, ok := publishedMinStakeLCAI[h.ChainID]; ok && minStake.Cmp(lcaiToWei(pub)) != 0 {
-			r.warn("stake", "on-chain minimum %s differs from the published %d LCAI for %s — docs stale?",
-				lcai(minStake), pub, networkName(h.ChainID))
-		}
 		if registered {
 			h.checkStake(ctx, r, minStake)
 		} else {

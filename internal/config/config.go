@@ -329,7 +329,9 @@ type Config struct {
 	// discovered but not yet been eligible for are not forgotten by a restart.
 	// Cover how long requests stay Open: the consumer-api default expiry is 1 h
 	// (1800 blocks at 2 s slots, 600 at 6 s); raise it where callers open
-	// requests with longer expiries. Defaults to 2000; 0 disables.
+	// requests with longer expiries. It also bounds a fresh start (no cursor
+	// persisted yet): discovery begins this far behind the head, not at block 1.
+	// Defaults to 1800 (1 h at 2 s blocks); 0 disables.
 	SortitionSessionLookbackBlocks uint64
 	// SortitionAdoptTimeoutBlocks is how long a claim may wait for its requester
 	// to adopt it before the worker releases it (releaseClaim), freeing the
@@ -576,7 +578,7 @@ func Load() (*Config, error) {
 	cfg.SortitionChunkSize = parseUint64("SORTITION_CHUNK_SIZE", 5000, &errs)
 	cfg.SortitionPollInterval = parseDuration("SORTITION_POLL_INTERVAL", "4s", &errs)
 	cfg.SortitionConfirmations = parseUint64("SORTITION_CONFIRMATIONS", 0, &errs)
-	cfg.SortitionSessionLookbackBlocks = parseUint64("SORTITION_SESSION_LOOKBACK_BLOCKS", 2000, &errs)
+	cfg.SortitionSessionLookbackBlocks = parseUint64("SORTITION_SESSION_LOOKBACK_BLOCKS", 1800, &errs)
 	cfg.SortitionAdoptTimeoutBlocks = parseUint64("SORTITION_ADOPT_TIMEOUT_BLOCKS", 30, &errs)
 	cfg.SortitionDeclineWhenFull = envOrDefault("SORTITION_DECLINE_WHEN_FULL", "true") != "false"
 	cfg.SortitionSessionRetryLimit = parseInt("SORTITION_SESSION_RETRY_LIMIT", 10, &errs)

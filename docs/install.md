@@ -8,7 +8,7 @@ A worker claims jobs on-chain through sortition, runs them on your own [Ollama](
 
 - A Linux host (amd64 or arm64) with a GPU, running Ollama. macOS builds exist too, but serving wants a Linux GPU box. No GPU? A small VPS with an API key works too: see [Serve from an API key](#serve-from-an-api-key-instead-of-a-gpu).
 - Outbound HTTPS and WSS access.
-- Testnet LCAI: **50,000 LCAI** stake (the on-chain minimum, `AIConfig.getMinWorkerStake()`, read on testnet on 2026-12-20) plus a gas buffer of about **50 LCAI**, so about **50,060 LCAI** in all. `init` and `preflight` read the minimum from the chain, so trust their figure if it has changed. Ask the LightChain team or the community channels for testnet LCAI.
+- Testnet LCAI: **50,000 LCAI** stake (the on-chain minimum, `AIConfig.getMinWorkerStake()`, read on testnet on 2026-12-21) plus a gas buffer of about **50 LCAI**, so about **50,060 LCAI** in all. `init` and `preflight` read the minimum from the chain, so trust their figure if it has changed. Ask the LightChain team or the community channels for testnet LCAI.
 
 ## 1. Install the CLI
 
@@ -34,25 +34,37 @@ ollama pull llama3:8b && ollama cp llama3:8b llama3-8b
 
 ### Serve from an API key instead of a GPU
 
-A worker can send its jobs to an OpenAI-compatible API (OpenRouter, Together, Groq, or your own vLLM server) with your own key, instead of running Ollama. Skip the `ollama pull` above, and in step 3 replace the `OLLAMA_URL` line with:
+A worker can send its jobs to an OpenAI-compatible API (OpenRouter, Together, Groq, or your own vLLM server) with your own key, instead of running Ollama. The API backend ships in the API worker's releases, not the GPU worker's, so in step 1 install that build instead (a pre-release, so name its tag):
+
+```bash
+curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.2/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.2 sh
+lightchain-worker version   # lightchain-worker v0.1.0-beta.2 (go…, <os>/<arch>) BETA (testnet)
+```
+
+Skip the `ollama pull` above, and in step 3 replace the `OLLAMA_URL` line with:
 
 ```bash
 INFERENCE_BACKEND=openai
 INFERENCE_API_URL=https://openrouter.ai/api/v1
 INFERENCE_API_KEY=sk-or-v1-...
-# on-chain name = route, separated by ";". A route is provider-model[@provider[:quantization]]
-# the devnet disputer's reference routes
-INFERENCE_API_MODELS=gpt-oss:20b=openai/gpt-oss-20b@coreweave:fp4;qwen3-vl:8b=qwen/qwen3-vl-8b-instruct@parasail:bf16
-# reasoning models need room to think before they answer; only gpt-oss's provider takes a think level
-MODEL_OPTIONS=gpt-oss:20b:num_predict=4096,think=low
-# optional: your per-job price per model, in wei (default: the model's on-chain fee)
-# WORKER_PRICES=gpt-oss:20b=2000000000000000
+# on-chain name = route, separated by ";". A route is provider-model[@provider[:quantization]].
+# Pin each route (@provider[:quantization]); see below.
+INFERENCE_API_MODELS=llama3-8b=meta-llama/llama-3-8b-instruct@<provider>:<quantization>
+# a local OpenAI-compatible server (vLLM, or Ollama's /v1) needs no key and no pin:
+# INFERENCE_API_URL=http://127.0.0.1:11434/v1
+# INFERENCE_API_MODELS=llama3-8b=llama3:8b
+# optional: your per-job price per model, in wei (default: the model's on-chain fee,
+# 0.02 LCAI for llama3-8b; the floor is half of it)
+# WORKER_PRICES=llama3-8b=20000000000000000
 ```
 
-**API workers run on devnet only.** Release v0.1.0-beta.1 is a BETA for a Lightchain devnet: testnet does not have the `api-inference` capability, worker pricing and request terms in SessionManager, or the disputer's hosted reference yet, so do not register an API worker on testnet or mainnet. See the [README](../README.md) for the devnet setup (its stake is the devnet's `MIN_WORKER_STAKE`, 50,000 LCAI).
+**BETA (testnet).** The API worker is a pre-release (v0.1.0-beta.2). It is proven live on testnet (chain 8200): a worker registered with 50,000 LCAI, declared `api-inference`, claimed a session that required it and settled jobs on chain, serving `llama3-8b` from an OpenAI-compatible endpoint. Testnet has the `api-inference` capability (bit 3, mask 8; devnet uses another bit, so do not copy masks between networks), worker pricing (`minPriceBps` 5000, half the fee) and request terms. Two things are not covered yet:
+
+- **The disputer does not re-execute api-inference jobs on testnet yet.** Its hosted reference is not live there, so API-worker answers are not checked today. That is not a licence to serve other weights: once the reference is on, an unpinned or substituted route answers differently from it, and the worker can lose disputes (15% of the minimum stake each, suspension after three). Pin every model now, to the route the disputer will use; the testnet reference routes are published when it goes live.
+- **Mainnet** does not have these contracts yet. Do not register an API worker there.
 
 - `SUPPORTED_MODELS` still lists the on-chain names. A name missing from `INFERENCE_API_MODELS` is sent to the API unchanged and unpinned.
-- **Map each name to the same open model, at the same size.** The disputer re-runs a sample of jobs and compares the answers. A substitute (a bigger model, a distill, a different family) answers differently, and a worker that fails a dispute loses stake. OpenRouter serves the same weights for `gpt-oss:20b` (`openai/gpt-oss-20b`), `gpt-oss:120b` (`openai/gpt-oss-120b`), `qwen3-vl:8b` (`qwen/qwen3-vl-8b-instruct`) and `gemma4:26b` (`google/gemma-4-26b-a4b-it`). Do not use `:free` variants: they are rate-limited and fail jobs under load.
+- **Map each name to the same open model, at the same size.** The disputer re-runs a sample of jobs and compares the answers (on testnet, once its hosted reference is live). A substitute (a bigger model, a distill, a different family) answers differently, and a worker that fails a dispute loses stake. OpenRouter serves the same weights for `gpt-oss:20b` (`openai/gpt-oss-20b`), `gpt-oss:120b` (`openai/gpt-oss-120b`), `qwen3-vl:8b` (`qwen/qwen3-vl-8b-instruct`) and `gemma4:26b` (`google/gemma-4-26b-a4b-it`). Do not use `:free` variants: they are rate-limited and fail jobs under load.
 - **Pin each model to the disputer's reference route.** OpenRouter serves one model id from several providers at different quantizations and moves requests between them. A pinned route (`@provider`, optionally `:quantization`) goes to that provider only, with no fallback, only if it honours every parameter including the seed, and only if it does not keep prompts. The disputer re-runs an API worker's jobs on its own reference route, so a job served from other weights can lose a dispute although the worker was honest.
 - The worker declares the `api-inference` capability on chain. Consumers whose prompts must stay on the worker exclude it, and the disputer audits it against the hosted reference instead of a local model.
 - **Use the disputer's generation options.** It re-runs a job with `DISPUTER_API_NUM_PREDICT` (default 1024) and `DISPUTER_API_MODEL_OPTIONS`, in `MODEL_OPTIONS` syntax. Keep `OLLAMA_NUM_PREDICT`, `MODEL_OPTIONS` and `OLLAMA_THINK` identical to those and to `DISPUTER_API_THINK` (default false): a different `max_tokens`, think level or temperature changes the answer and can lose a dispute.
@@ -63,8 +75,6 @@ MODEL_OPTIONS=gpt-oss:20b:num_predict=4096,think=low
 - Your provider's terms apply to how you use your key; some restrict reselling their output.
 
 ## 3. Write the config file
-
-> **Stale addresses.** On 2026-12-20 the `JOB_REGISTRY_ADDRESS`, `SESSION_MANAGER_ADDRESS` and `AI_CONFIG_ADDRESS` below had no contract code on testnet (chain 8200); only the WorkerRegistry predeploy (`0x…1002`) is live there. Get the current addresses from the LightChain team before you register. None of this applies to the API-worker beta, which is devnet only.
 
 One environment file holds everything: `init` reads it, and the systemd service reads it too. The command below creates it with a random keystore password. Replace `SUPPORTED_MODELS` with the names you pulled, comma-separated.
 
@@ -77,9 +87,9 @@ CHAIN_ID=8200
 RPC_URL=https://rpc.testnet.lightchain.ai
 BEACON_API_URL=https://beacon.testnet.lightchain.ai
 WORKER_REGISTRY_ADDRESS=0x0000000000000000000000000000000000001002
-JOB_REGISTRY_ADDRESS=0x531b3A87c5D785441B9cF55b98169F20FD9056a7
-SESSION_MANAGER_ADDRESS=0x86AdA80864e87dE2275200FeE905b5C32b32Bf68
-AI_CONFIG_ADDRESS=0xeCF4Ca5Ba6D97ae586993e170764a1E92231b67e
+JOB_REGISTRY_ADDRESS=0xD09482621a7D7df81E69fDB8F14961c0BfbaF63D
+SESSION_MANAGER_ADDRESS=0xf60CD9DAABcEF08d0d706128E331f15Edc970bad
+AI_CONFIG_ADDRESS=0x0A1C47dDd3d9E0fb2c7460b10aB8984e237a396a
 
 # external worker profile: sortition claims, egress through the gateway
 SORTITION_ENABLED=true
@@ -241,7 +251,7 @@ sudo docker compose up -d
 
 ## Testnet reference
 
-The JobRegistry, SessionManager and AIConfig addresses in this table are stale (no code on chain 8200 as of 2026-12-20); see the note in [step 3](#3-write-the-config-file).
+The addresses below are the testnet contracts a worker used live on 2026-12-21. `init` and `preflight` read everything else (minimum stake, model fees, capabilities) from the chain.
 
 | Item | Value |
 |---|---|
@@ -250,7 +260,9 @@ The JobRegistry, SessionManager and AIConfig addresses in this table are stale (
 | Beacon API | `https://beacon.testnet.lightchain.ai` |
 | Worker gateway | `https://worker-gateway.testnet.lightchain.ai` |
 | WorkerRegistry | `0x0000000000000000000000000000000000001002` |
-| JobRegistry | `0x531b3A87c5D785441B9cF55b98169F20FD9056a7` |
-| SessionManager | `0x86AdA80864e87dE2275200FeE905b5C32b32Bf68` |
-| AIConfig | `0xeCF4Ca5Ba6D97ae586993e170764a1E92231b67e` |
+| JobRegistry | `0xD09482621a7D7df81E69fDB8F14961c0BfbaF63D` |
+| SessionManager | `0xf60CD9DAABcEF08d0d706128E331f15Edc970bad` |
+| AIConfig | `0x0A1C47dDd3d9E0fb2c7460b10aB8984e237a396a` |
+| `api-inference` capability | bit 3 (mask `8`) |
+| Minimum stake | 50,000 LCAI |
 | Model list | `https://chat-api.testnet.lightchain.ai/api/indexer/models` |

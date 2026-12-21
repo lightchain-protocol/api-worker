@@ -166,6 +166,8 @@ func parseFlags(fs *flag.FlagSet, args []string) {
 }
 
 func printUsage() {
+	fmt.Fprintf(os.Stderr, "%s — the API worker is a pre-release, proven on Lightchain testnet (chain 8200).\n"+
+		"The disputer does not re-execute api-inference jobs yet; pin every model's route before it does.\n\n", hwinfo.Status)
 	fmt.Fprintln(os.Stderr, `lightchain-worker — operator CLI for worker on-chain registration
 
 Usage: lightchain-worker <command>

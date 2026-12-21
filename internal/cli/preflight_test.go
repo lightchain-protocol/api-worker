@@ -237,17 +237,22 @@ func TestPreflight_StakeBelowMinimum(t *testing.T) {
 	assert.Contains(t, buf.String(), "topUpStake")
 }
 
-func TestPreflight_MinimumDiffersFromPublished_Warns(t *testing.T) {
+// The on-chain minimum is the only one preflight checks against: testnet's
+// 50,000 LCAI minimum (with matching stake) passes without a warning about a
+// figure compiled into the binary.
+func TestPreflight_OnChainMinimumIsTheOnlyMinimum(t *testing.T) {
 	t.Parallel()
 	fc := greenChain(time.Now(), nil)
-	fc.minStake = lcaiWei(4000)
+	fc.minStake = lcaiWei(50_000)
+	fc.stake = lcaiWei(50_000)
 	h, buf := newPreflight(t, fc, nil, nil)
 
 	ok := h.Run(context.Background())
 
 	require.True(t, ok)
-	assert.Contains(t, buf.String(), "[WARN] stake")
-	assert.Contains(t, buf.String(), "published")
+	assert.NotContains(t, buf.String(), "[WARN] stake")
+	assert.NotContains(t, buf.String(), "published")
+	assert.Contains(t, buf.String(), "[PASS] stake")
 }
 
 func TestPreflight_Suspended(t *testing.T) {
