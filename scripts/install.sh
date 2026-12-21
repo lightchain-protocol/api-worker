@@ -1,7 +1,10 @@
 #!/bin/sh
-# One-line installer for the LightChain worker CLI:
+# One-line installer for the LightChain API worker CLI (this repository's
+# releases; the GPU worker's installer lives in lightchain-worker):
 #
-#   curl -fsSL https://github.com/lightchain-protocol/lightchain-worker/releases/latest/download/install.sh | sudo sh
+#   curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.1/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.1 sh
+#
+# Pre-releases (BETA) are never "latest" on GitHub, so name the tag.
 #
 # It downloads the lightchain-worker binary for this OS and CPU, checks its
 # SHA-256 against the release's checksums.txt, and installs it. Nothing else:
@@ -18,7 +21,7 @@
 #   curl -fsSL …/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v1.2.3 sh
 set -eu
 
-releases=${LIGHTCHAIN_WORKER_RELEASES:-https://github.com/lightchain-protocol/lightchain-worker/releases}
+releases=${LIGHTCHAIN_WORKER_RELEASES:-https://github.com/lightchain-protocol/api-worker/releases}
 version=${LIGHTCHAIN_WORKER_VERSION:-latest}
 install_dir=${INSTALL_DIR:-/usr/local/bin}
 

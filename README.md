@@ -1,8 +1,12 @@
 # Lightchain API workers
 
+> **BETA — devnet only.** v0.1.0-beta.1 runs against a Lightchain devnet. Testnet and mainnet need protocol changes that are not deployed yet (the `api-inference` capability, worker pricing and request terms in SessionManager, and the disputer's hosted reference). Do not stake on testnet or mainnet with this release.
+>
+> Release notes: [CHANGELOG.md](CHANGELOG.md).
+
 Run a Lightchain worker without a GPU. An API worker serves inference jobs from an OpenAI-compatible API (OpenRouter, Together, Groq, or your own vLLM server) using **your own API key**, kept in your local env. You register it on-chain with stake like any other worker. It claims jobs through sortition, streams the answer to the consumer and settles the result on-chain.
 
-This is the Lightchain worker ([lightchain-protocol/lightchain-worker](https://github.com/lightchain-protocol/lightchain-worker)) plus the API backend. Ollama workers keep working exactly as before. API workers run on **devnet only** for now.
+This is the Lightchain worker ([lightchain-protocol/lightchain-worker](https://github.com/lightchain-protocol/lightchain-worker)) plus the API backend. Ollama workers keep working exactly as before. API workers run on **devnet only** for now (see the banner above): the protocol pieces they need exist only on a devnet from the orchestrator's `devnet-beta` branch.
 
 ## Quick start (local devnet)
 
@@ -88,7 +92,9 @@ Every request uses temperature 0 and a fixed seed. `OLLAMA_TIMEOUT` and `OLLAMA_
 
 ## Run a worker
 
-Follow the install guide: **[docs/install.md](docs/install.md)**. It goes from a bare host to a serving testnet worker. A copy for the docs site (<https://docs.lightchain.ai>, under worker-and-model / run-a-worker) is pending; until it is published, `docs/install.md` is the reference.
+This section is about the GPU (Ollama) worker, which is released from [lightchain-worker](https://github.com/lightchain-protocol/lightchain-worker). **An API worker from this beta does not run on testnet**: use the [devnet quick start](#quick-start-local-devnet) above.
+
+Follow the install guide: **[docs/install.md](docs/install.md)**. It goes from a bare host to a serving testnet (GPU) worker. A copy for the docs site (<https://docs.lightchain.ai>, under worker-and-model / run-a-worker) is pending; until it is published, `docs/install.md` is the reference.
 
 In short:
 
@@ -118,4 +124,8 @@ make test-install   # installer against a file:// release: good checksum install
 
 ## Releases
 
-`make release` writes `dist/`: one CLI binary per platform (`lightchain-worker-{linux,darwin}-{amd64,arm64}`), `install.sh`, and a `checksums.txt` (SHA-256) covering them all. Attach every file in `dist/` to a GitHub release. The installer downloads from `…/releases/latest/download/` (or `…/releases/download/<tag>/` with `LIGHTCHAIN_WORKER_VERSION`), so a release must carry all of them.
+`make release VERSION=<tag>` writes `dist/`: one CLI binary per platform (`lightchain-worker-{linux,darwin}-{amd64,arm64}`), `install.sh`, and a `checksums.txt` (SHA-256) covering them all. `VERSION` is stamped into the binaries: `lightchain-worker version` prints it (an untagged build prints `dev+<commit>`). Attach every file in `dist/` to a GitHub release. The installer downloads from `…/releases/latest/download/` (or `…/releases/download/<tag>/` with `LIGHTCHAIN_WORKER_VERSION`), so a release must carry all of them. This repository's releases are BETA pre-releases, which GitHub never serves as `latest`, so install one by naming its tag:
+
+```bash
+curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.1/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.1 sh
+```
