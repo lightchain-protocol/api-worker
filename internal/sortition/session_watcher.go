@@ -93,8 +93,10 @@ type SessionWatcherOpts struct {
 	// so without this a restart forgets every request discovered before the
 	// cursor — including ones still waiting out the sortition threshold. Size it
 	// to how long requests stay Open: the consumer-api's default expiry is 1 h,
-	// but callers may request longer, so raise it where they do. Zero disables
-	// the look-back.
+	// but callers may request longer, so raise it where they do. It also bounds
+	// a fresh start: with no persisted cursor, discovery begins LookbackBlocks
+	// behind the head instead of at block 1. Zero disables the look-back (and
+	// a fresh start then scans the whole history).
 	LookbackBlocks uint64
 	// AdoptTimeoutBlocks is how many blocks a claim may wait for its requester
 	// to adopt it before the worker gives it back (releaseClaim). An unadopted
@@ -249,6 +251,21 @@ func (w *SessionWatcher) RunOnce(ctx context.Context) error {
 	cursor, err := w.cursor.Get(cursorSessionRequested)
 	if err != nil {
 		return err
+	}
+
+	// Fresh start (no cursor persisted yet): begin discovery LookbackBlocks
+	// behind the head, not at block 1. A request older than that has expired
+	// or been claimed, and walking the chain's whole history, one
+	// getRequestInfo per request, kept a new worker from reaching the open
+	// requests at all. Zero look-back keeps the full-history scan.
+	if cursor == 0 && w.lookback > 0 && safeHead > w.lookback {
+		cursor = safeHead - w.lookback
+		if err := w.cursor.Set(cursorSessionRequested, cursor); err != nil {
+			return err
+		}
+		w.seeded = true // the window behind the head is the discovery range itself
+		w.log.Info("no session cursor yet; starting discovery at the look-back window",
+			"fromBlock", cursor+1, "toBlock", safeHead, "lookbackBlocks", w.lookback)
 	}
 
 	// Phase 0: Reseed — once per process, look behind the cursor. A failure

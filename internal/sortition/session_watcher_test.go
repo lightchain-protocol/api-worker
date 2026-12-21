@@ -436,7 +436,9 @@ func restartedWatcher(t *testing.T, lookback uint64) (*mockClaimClient, *Session
 	dir := t.TempDir()
 	cs1, err := NewCursorStore(dir)
 	require.NoError(t, err)
-	first := newSWWithCursor(t, mc, &counter, cs1, lookback)
+	// The first run's own look-back is 0 so it scans from block 1 and finds
+	// the request at block 50 whatever the restarted watcher's look-back is.
+	first := newSWWithCursor(t, mc, &counter, cs1, 0)
 	require.NoError(t, first.RunOnce(context.Background()))
 	require.Empty(t, mc.claimed, "ineligible at discovery: no claim")
 	require.Contains(t, first.pending, uint64(1))
@@ -524,4 +526,66 @@ func TestSessionWatcher_LookbackGivesUpAfterMaxAttempts(t *testing.T) {
 		}
 	}
 	require.Equal(t, reseedMaxAttempts, attempts, "look-back attempted exactly reseedMaxAttempts times")
+}
+
+// A fresh start (no cursor persisted) must not walk the chain's whole history:
+// on testnet that put ~4,000 old requests in the pending set, read one by one,
+// and the worker never reached the open ones. Discovery starts LookbackBlocks
+// behind the head instead, persists that start, and does not look back again.
+func TestSessionWatcher_FreshStartBeginsAtLookbackWindow(t *testing.T) {
+	var counter atomic.Int32
+	mc := &mockClaimClient{
+		head: chain.HeadInfo{Number: 2_000_000},
+		requested: []chain.SessionRequestedEvent{
+			{ReqID: 1, BlockNumber: 10},        // ancient: must not be read at all
+			{ReqID: 2, BlockNumber: 1_990_000}, // older than the window
+			{ReqID: 3, BlockNumber: 1_999_000}, // inside the last 1800 blocks
+		},
+		eligible: map[uint64]bool{1: true, 2: true, 3: true},
+	}
+	cs, err := NewCursorStore(t.TempDir())
+	require.NoError(t, err)
+	sw := newSWWithCursor(t, mc, &counter, cs, 1800)
+
+	require.NoError(t, sw.RunOnce(context.Background()))
+	require.Equal(t, []uint64{3}, mc.claimed, "only the request inside the look-back window")
+	require.Equal(t, 1, mc.capsReads, "old requests are never evaluated")
+	require.Equal(t, [][2]uint64{{1_998_201, 2_000_000}}, mc.filterRanges,
+		"one discovery range over the window; no separate look-back behind it")
+	got, err := cs.Get(cursorSessionRequested)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2_000_000), got)
+
+	// A restart from here behaves as before: look back behind the persisted cursor.
+	mc.filterRanges = nil
+	mc.head = chain.HeadInfo{Number: 2_000_010}
+	require.NoError(t, newSWWithCursor(t, mc, &counter, cs, 1800).RunOnce(context.Background()))
+	require.Equal(t, [][2]uint64{{1_998_201, 2_000_000}, {2_000_001, 2_000_010}}, mc.filterRanges)
+}
+
+// With the look-back at zero a fresh start keeps the full-history scan, and a
+// chain younger than the window is scanned from block 1 as before.
+func TestSessionWatcher_FreshStartWithoutLookbackOrShortChain(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		head     uint64
+		lookback uint64
+	}{
+		{"zero look-back", 2_000_000, 0},
+		{"chain shorter than the window", 1_000, 1800},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var counter atomic.Int32
+			mc := &mockClaimClient{
+				head:      chain.HeadInfo{Number: tc.head},
+				requested: []chain.SessionRequestedEvent{{ReqID: 1, BlockNumber: 10}},
+				eligible:  map[uint64]bool{1: true},
+			}
+			cs, err := NewCursorStore(t.TempDir())
+			require.NoError(t, err)
+			require.NoError(t, newSWWithCursor(t, mc, &counter, cs, tc.lookback).RunOnce(context.Background()))
+			require.Equal(t, []uint64{1}, mc.claimed)
+			require.Equal(t, uint64(1), mc.filterRanges[0][0], "scanned from block 1")
+		})
+	}
 }

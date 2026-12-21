@@ -11,7 +11,7 @@ import (
 
 // Version is the release version, set at build time:
 //
-//	go build -ldflags "-X github.com/lightchain/worker/internal/hwinfo.Version=v0.1.0-beta.1"
+//	go build -ldflags "-X github.com/lightchain/worker/internal/hwinfo.Version=v0.1.0-beta.2"
 //
 // make release sets it. Left empty, WorkerVersion falls back to the VCS
 // revision of the build.
@@ -49,8 +49,16 @@ func WorkerVersion() string {
 	return "dev+" + rev
 }
 
+// Status is the release's maturity and the network it is proven on, printed
+// with the version and in the usage text. Empty for a general release.
+const Status = "BETA (testnet)"
+
 // Build is the running build on one line, for `lightchain-worker version`,
-// e.g. "lightchain-worker v1.2.3 (go1.26.0, linux/amd64)".
+// e.g. "lightchain-worker v1.2.3 (go1.26.0, linux/amd64) BETA (testnet)".
 func Build() string {
-	return fmt.Sprintf("lightchain-worker %s (%s, %s/%s)", WorkerVersion(), runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	b := fmt.Sprintf("lightchain-worker %s (%s, %s/%s)", WorkerVersion(), runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	if Status != "" {
+		b += " " + Status
+	}
+	return b
 }

@@ -692,6 +692,15 @@ func TestConfig_SortitionDefaults(t *testing.T) {
 	require.Equal(t, 4*time.Second, cfg.SortitionPollInterval)
 	require.Equal(t, uint64(0), cfg.SortitionConfirmations)
 	require.Equal(t, 10, cfg.SortitionSessionRetryLimit)
+	// 1 h at 2 s blocks, the consumer-api's default request expiry.
+	require.Equal(t, uint64(1800), cfg.SortitionSessionLookbackBlocks)
+}
+
+func TestConfig_SortitionSessionLookbackBlocks_Parses(t *testing.T) {
+	cfg := loadValidConfig(t, map[string]string{"SORTITION_SESSION_LOOKBACK_BLOCKS": "300"})
+	require.Equal(t, uint64(300), cfg.SortitionSessionLookbackBlocks)
+	cfg = loadValidConfig(t, map[string]string{"SORTITION_SESSION_LOOKBACK_BLOCKS": "0"})
+	require.Equal(t, uint64(0), cfg.SortitionSessionLookbackBlocks)
 }
 
 func TestConfig_SortitionSessionRetryLimit_Parses(t *testing.T) {

@@ -2,7 +2,7 @@
 # One-line installer for the LightChain API worker CLI (this repository's
 # releases; the GPU worker's installer lives in lightchain-worker):
 #
-#   curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.1/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.1 sh
+#   curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.2/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.2 sh
 #
 # Pre-releases (BETA) are never "latest" on GitHub, so name the tag.
 #
