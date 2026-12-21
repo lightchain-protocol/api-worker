@@ -1,8 +1,8 @@
 # Changelog
 
-## v0.1.0-beta.2 — BETA (testnet)
+## v0.1.0-beta.3 — BETA (testnet)
 
-> **BETA (testnet).** v0.1.0-beta.2 is a pre-release, proven live on Lightchain testnet (chain 8200). The disputer does not re-execute api-inference jobs on testnet yet; once it does, a worker whose routes are not pinned to its reference can lose disputes. Mainnet does not have the API-worker contracts yet.
+> **BETA (testnet).** v0.1.0-beta.3 is a pre-release, proven live on Lightchain testnet (chain 8200). The disputer does not re-execute api-inference jobs on testnet yet; once it does, a worker whose routes are not pinned to its reference can lose disputes. Mainnet does not have the API-worker contracts yet.
 
 Supersedes v0.1.0-beta.1, which was built but never published. Its binaries and its default configuration differ from beta.1's, so it carries a new version.
 
@@ -21,7 +21,7 @@ The two problems that run found are fixed here.
 - **A fresh start claims within seconds.** With no saved sortition cursor, the session watcher used to scan from block 1, put every request testnet had ever seen (about 4,000) in its pending set, and read them one by one; after 10 minutes it had still not reached the open ones and claimed nothing. Discovery now starts `SORTITION_SESSION_LOOKBACK_BLOCKS` behind the head. `0` keeps the full-history scan.
 - **`SORTITION_SESSION_LOOKBACK_BLOCKS` defaults to 1800** (was 2000): 1 h at 2 s blocks, the consumer-api's default request expiry. It now also bounds the fresh start above, besides the look-back behind the saved cursor after a restart.
 - **`preflight` no longer compares the on-chain minimum stake with a figure compiled into the binary.** Testnet's had gone stale (5,000 LCAI against 50,000 on chain), so every testnet preflight warned about it. The on-chain `AIConfig.getMinWorkerStake()` is the only minimum checked.
-- **BETA (testnet) status** in `lightchain-worker version` (`lightchain-worker v0.1.0-beta.2 (go…, <os>/<arch>) BETA (testnet)`) and at the top of `lightchain-worker help`.
+- **BETA (testnet) status** in `lightchain-worker version` (`lightchain-worker v0.1.0-beta.3 (go…, <os>/<arch>) BETA (testnet)`) and at the top of `lightchain-worker help`.
 - **Docs for testnet.** `api-worker.env.example` targets testnet (chain 8200, the live contract addresses, the worker gateway, `llama3-8b`); the README has a testnet quick start; `docs/install.md` drops the stale-address warning and the old JobRegistry, SessionManager and AIConfig addresses for the live ones, and says how to install the API worker build. "Do not stake on testnet" is gone.
 
 ### Testnet contracts
@@ -54,8 +54,8 @@ RPC `https://rpc.testnet.lightchain.ai`, beacon `https://beacon.testnet.lightcha
 Pre-releases are never GitHub's `latest`, so name the tag:
 
 ```bash
-curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.2/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.2 sh
-lightchain-worker version   # lightchain-worker v0.1.0-beta.2 (go…, <os>/<arch>) BETA (testnet)
+curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.3/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.3 sh
+lightchain-worker version   # lightchain-worker v0.1.0-beta.3 (go…, <os>/<arch>) BETA (testnet)
 ```
 
 An operator already running a beta.1 build upgrades in place: the keys, registration and state directories carry over. Drop a `SORTITION_SESSION_LOOKBACK_BLOCKS` set only to work around the slow fresh start.
@@ -66,7 +66,11 @@ The release carries `checksums.txt` (SHA-256 of every binary and `install.sh`, r
 
 ## v0.1.0-beta.1 — BETA, devnet only (not published)
 
-Built locally (commit `cdf773a`) but never tagged or published; superseded by v0.1.0-beta.2. Kept for the record.
+Built locally (commit `cdf773a`) but never tagged or published; superseded by v0.1.0-beta.3.
+
+## v0.1.0-beta.2 — not released
+
+Tagged on GitHub but never released; superseded by v0.1.0-beta.3, which has the same code. Kept for the record.
 
 > **BETA — devnet only.** v0.1.0-beta.1 runs against a Lightchain devnet. Testnet and mainnet need protocol changes that are not deployed yet (the `api-inference` capability, worker pricing and request terms in SessionManager, and the disputer's hosted reference). Do not stake on testnet or mainnet with this release.
 

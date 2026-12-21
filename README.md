@@ -1,6 +1,6 @@
 # Lightchain API workers
 
-> **BETA (testnet).** v0.1.0-beta.2 is a pre-release, proven live on Lightchain testnet (chain 8200): a worker registered with the 50,000 LCAI minimum stake, declared `api-inference`, claimed a session that required it and settled jobs on chain. Not covered yet:
+> **BETA (testnet).** v0.1.0-beta.3 is a pre-release, proven live on Lightchain testnet (chain 8200): a worker registered with the 50,000 LCAI minimum stake, declared `api-inference`, claimed a session that required it and settled jobs on chain. Not covered yet:
 >
 > - **The disputer does not re-execute api-inference jobs on testnet yet** (its hosted reference is not live there), so API-worker answers are not checked today. Once it is on, a worker whose routes are not pinned to the disputer's reference can lose disputes, at 15% of the minimum stake each. Pin every model now.
 > - **Mainnet** does not have the API-worker contracts yet. Do not register an API worker there.
@@ -16,8 +16,8 @@ This is the Lightchain worker ([lightchain-protocol/lightchain-worker](https://g
 You need **50,000 LCAI** of testnet stake (the on-chain minimum) plus about 50 LCAI for gas, and an OpenAI-compatible endpoint: a provider with your key, or your own vLLM or Ollama server (`/v1`).
 
 ```bash
-curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.2/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.2 sh
-lightchain-worker version             # lightchain-worker v0.1.0-beta.2 (go…, <os>/<arch>) BETA (testnet)
+curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.3/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.3 sh
+lightchain-worker version             # lightchain-worker v0.1.0-beta.3 (go…, <os>/<arch>) BETA (testnet)
 
 cp api-worker.env.example .env        # testnet addresses are filled in; add your key, a keystore password, your routes
 chmod 600 .env
@@ -134,5 +134,5 @@ make test-install   # installer against a file:// release: good checksum install
 `make release VERSION=<tag>` writes `dist/`: one CLI binary per platform (`lightchain-worker-{linux,darwin}-{amd64,arm64}`), `install.sh`, and a `checksums.txt` (SHA-256) covering them all. `VERSION` is stamped into the binaries: `lightchain-worker version` prints it (an untagged build prints `dev+<commit>`). Attach every file in `dist/` to a GitHub release. The installer downloads from `…/releases/latest/download/` (or `…/releases/download/<tag>/` with `LIGHTCHAIN_WORKER_VERSION`), so a release must carry all of them. This repository's releases are BETA pre-releases, which GitHub never serves as `latest`, so install one by naming its tag:
 
 ```bash
-curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.2/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.2 sh
+curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.3/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.3 sh
 ```

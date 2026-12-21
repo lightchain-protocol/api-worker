@@ -11,7 +11,7 @@ import (
 
 // Version is the release version, set at build time:
 //
-//	go build -ldflags "-X github.com/lightchain/worker/internal/hwinfo.Version=v0.1.0-beta.2"
+//	go build -ldflags "-X github.com/lightchain/worker/internal/hwinfo.Version=v0.1.0-beta.3"
 //
 // make release sets it. Left empty, WorkerVersion falls back to the VCS
 // revision of the build.

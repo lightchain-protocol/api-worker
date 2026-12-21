@@ -37,8 +37,8 @@ ollama pull llama3:8b && ollama cp llama3:8b llama3-8b
 A worker can send its jobs to an OpenAI-compatible API (OpenRouter, Together, Groq, or your own vLLM server) with your own key, instead of running Ollama. The API backend ships in the API worker's releases, not the GPU worker's, so in step 1 install that build instead (a pre-release, so name its tag):
 
 ```bash
-curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.2/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.2 sh
-lightchain-worker version   # lightchain-worker v0.1.0-beta.2 (go…, <os>/<arch>) BETA (testnet)
+curl -fsSL https://github.com/lightchain-protocol/api-worker/releases/download/v0.1.0-beta.3/install.sh | sudo LIGHTCHAIN_WORKER_VERSION=v0.1.0-beta.3 sh
+lightchain-worker version   # lightchain-worker v0.1.0-beta.3 (go…, <os>/<arch>) BETA (testnet)
 ```
 
 Skip the `ollama pull` above, and in step 3 replace the `OLLAMA_URL` line with:
@@ -58,7 +58,7 @@ INFERENCE_API_MODELS=llama3-8b=meta-llama/llama-3-8b-instruct@<provider>:<quanti
 # WORKER_PRICES=llama3-8b=20000000000000000
 ```
 
-**BETA (testnet).** The API worker is a pre-release (v0.1.0-beta.2). It is proven live on testnet (chain 8200): a worker registered with 50,000 LCAI, declared `api-inference`, claimed a session that required it and settled jobs on chain, serving `llama3-8b` from an OpenAI-compatible endpoint. Testnet has the `api-inference` capability (bit 3, mask 8; devnet uses another bit, so do not copy masks between networks), worker pricing (`minPriceBps` 5000, half the fee) and request terms. Two things are not covered yet:
+**BETA (testnet).** The API worker is a pre-release (v0.1.0-beta.3). It is proven live on testnet (chain 8200): a worker registered with 50,000 LCAI, declared `api-inference`, claimed a session that required it and settled jobs on chain, serving `llama3-8b` from an OpenAI-compatible endpoint. Testnet has the `api-inference` capability (bit 3, mask 8; devnet uses another bit, so do not copy masks between networks), worker pricing (`minPriceBps` 5000, half the fee) and request terms. Two things are not covered yet:
 
 - **The disputer does not re-execute api-inference jobs on testnet yet.** Its hosted reference is not live there, so API-worker answers are not checked today. That is not a licence to serve other weights: once the reference is on, an unpinned or substituted route answers differently from it, and the worker can lose disputes (15% of the minimum stake each, suspension after three). Pin every model now, to the route the disputer will use; the testnet reference routes are published when it goes live.
 - **Mainnet** does not have these contracts yet. Do not register an API worker there.

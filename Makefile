@@ -5,7 +5,7 @@
 DIST      ?= dist
 PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 # Stamped into the binary; `lightchain-worker version` prints it. Pass the tag
-# (make release VERSION=v0.1.0-beta.2); an untagged build reports dev+<commit>.
+# (make release VERSION=v0.1.0-beta.3); an untagged build reports dev+<commit>.
 VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 SHA256    := $(shell command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo shasum -a 256)
 

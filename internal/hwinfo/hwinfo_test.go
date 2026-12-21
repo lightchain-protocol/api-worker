@@ -11,8 +11,8 @@ func TestWorkerVersion(t *testing.T) {
 	old := Version
 	defer func() { Version = old }()
 
-	Version = "v0.1.0-beta.2"
-	assert.Equal(t, "v0.1.0-beta.2", WorkerVersion())
+	Version = "v0.1.0-beta.3"
+	assert.Equal(t, "v0.1.0-beta.3", WorkerVersion())
 	Version = ""
 	got := WorkerVersion()
 	assert.True(t, got == "dev" || strings.HasPrefix(got, "dev+"), "want dev or dev+<rev>, got %q", got)
