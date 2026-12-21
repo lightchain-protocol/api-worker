@@ -8,7 +8,7 @@ A worker claims jobs on-chain through sortition, runs them on your own [Ollama](
 
 - A Linux host (amd64 or arm64) with a GPU, running Ollama. macOS builds exist too, but serving wants a Linux GPU box. No GPU? A small VPS with an API key works too: see [Serve from an API key](#serve-from-an-api-key-instead-of-a-gpu).
 - Outbound HTTPS and WSS access.
-- Testnet LCAI: **5,000 LCAI** stake (the on-chain minimum, `AIConfig.getMinWorkerStake()`) plus a gas buffer of about **50 LCAI**, so about **5,060 LCAI** in all. Ask the LightChain team or the community channels for testnet LCAI.
+- Testnet LCAI: **50,000 LCAI** stake (the on-chain minimum, `AIConfig.getMinWorkerStake()`, read on testnet on 2026-12-20) plus a gas buffer of about **50 LCAI**, so about **50,060 LCAI** in all. `init` and `preflight` read the minimum from the chain, so trust their figure if it has changed. Ask the LightChain team or the community channels for testnet LCAI.
 
 ## 1. Install the CLI
 
@@ -49,7 +49,7 @@ MODEL_OPTIONS=gpt-oss:20b:num_predict=4096,think=low
 # WORKER_PRICES=gpt-oss:20b=2000000000000000
 ```
 
-API workers run on devnet only for now; see the [README](../README.md) for the devnet setup.
+**API workers run on devnet only.** Release v0.1.0-beta.1 is a BETA for a Lightchain devnet: testnet does not have the `api-inference` capability, worker pricing and request terms in SessionManager, or the disputer's hosted reference yet, so do not register an API worker on testnet or mainnet. See the [README](../README.md) for the devnet setup (its stake is the devnet's `MIN_WORKER_STAKE`, 50,000 LCAI).
 
 - `SUPPORTED_MODELS` still lists the on-chain names. A name missing from `INFERENCE_API_MODELS` is sent to the API unchanged and unpinned.
 - **Map each name to the same open model, at the same size.** The disputer re-runs a sample of jobs and compares the answers. A substitute (a bigger model, a distill, a different family) answers differently, and a worker that fails a dispute loses stake. OpenRouter serves the same weights for `gpt-oss:20b` (`openai/gpt-oss-20b`), `gpt-oss:120b` (`openai/gpt-oss-120b`), `qwen3-vl:8b` (`qwen/qwen3-vl-8b-instruct`) and `gemma4:26b` (`google/gemma-4-26b-a4b-it`). Do not use `:free` variants: they are rate-limited and fail jobs under load.
@@ -63,6 +63,8 @@ API workers run on devnet only for now; see the [README](../README.md) for the d
 - Your provider's terms apply to how you use your key; some restrict reselling their output.
 
 ## 3. Write the config file
+
+> **Stale addresses.** On 2026-12-20 the `JOB_REGISTRY_ADDRESS`, `SESSION_MANAGER_ADDRESS` and `AI_CONFIG_ADDRESS` below had no contract code on testnet (chain 8200); only the WorkerRegistry predeploy (`0x…1002`) is live there. Get the current addresses from the LightChain team before you register. None of this applies to the API-worker beta, which is devnet only.
 
 One environment file holds everything: `init` reads it, and the systemd service reads it too. The command below creates it with a random keystore password. Replace `SUPPORTED_MODELS` with the names you pulled, comma-separated.
 
@@ -125,7 +127,7 @@ lcw init
 2. **Register with stake.** `init` checks the model names against the chain and your balance against the stake before it spends anything. If the address is not funded yet, it tells you how much to send:
 
    ```
-   init: worker 0x7E7D…2838 holds 0 LCAI; registering stakes 5000 LCAI and needs gas on top — send at least 5050 LCAI to it, then re-run `lightchain-worker init`
+   init: worker 0x7E7D…2838 holds 0 LCAI; registering stakes 50000 LCAI and needs gas on top — send at least 50050 LCAI to it, then re-run `lightchain-worker init`
    ```
 
    Fund the address and run `lcw init` again. Send a little more than the minimum it names, since registering spends some gas; otherwise preflight later warns that the balance is below the 50 LCAI buffer. It asks you to confirm the stake, then registers the worker. That publishes the encryption key (created now at `ENCRYPTION_KEYSTORE_PATH`), stakes the minimum, and adds your models. Set `WORKER_STAKE` (in wei) only to stake more than the minimum.
@@ -238,6 +240,8 @@ sudo docker compose up -d
 `init` in the container needs an image built from a worker release that has the command.
 
 ## Testnet reference
+
+The JobRegistry, SessionManager and AIConfig addresses in this table are stale (no code on chain 8200 as of 2026-12-20); see the note in [step 3](#3-write-the-config-file).
 
 | Item | Value |
 |---|---|
